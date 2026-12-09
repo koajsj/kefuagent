@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
@@ -5,9 +6,10 @@ from uuid import UUID
 from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
-from support_agent.db import set_tenant
+from support_agent.db import reject_source_contention, set_tenant
 from support_agent.errors import AppError, forbidden
 from support_agent.models import AuthSession, Membership, Tenant, User
 from support_agent.security import token_digest
@@ -20,9 +22,34 @@ def get_db(request: Request):
     with request.app.state.sessions() as db:
         try:
             yield db
-            db.commit()
+            # Separate pending SQL from a possible loss of COMMIT acknowledgement.
+            with reject_source_contention():
+                db.flush()
+            try:
+                with reject_source_contention():
+                    db.commit()
+            except DBAPIError as exc:
+                sqlstate = getattr(exc.orig, "sqlstate", None) or ""
+                if (
+                    exc.connection_invalidated
+                    or sqlstate.startswith("08")
+                    or sqlstate in {"40003", "57P01", "57P02"}
+                    or (not sqlstate and isinstance(exc, (InterfaceError, OperationalError)))
+                ):
+                    raise AppError(
+                        503,
+                        "transaction_outcome_unknown",
+                        "The transaction outcome could not be confirmed; check state before retrying",
+                    ) from None
+                raise
         except Exception:
-            db.rollback()
+            try:
+                db.rollback()
+            except DBAPIError:
+                db.invalidate()
+                logging.getLogger("support_agent").warning(
+                    "database_rollback_failed request_id=%s", request.state.request_id
+                )
             raise
 
 
@@ -152,6 +179,7 @@ def resume_context(db, context, request, *, admin=False):
         text("SELECT set_config('app.user_id', :user_id, true)"),
         {"user_id": str(context.user_id)},
     )
+    request.state.session_expires_at = auth.expires_at
     return replace(context, role=link.role)
 
 
@@ -162,3 +190,13 @@ def locked_staff_context(db, context, request, *, admin=False):
         raise forbidden()
     authorization_gate(db, user_id=context.user_id, tenant_id=context.tenant_id)
     return resume_context(db, context, request, admin=admin)
+
+
+def staff_read_context(request: Request, db: Database, context: TenantContext):
+    current = locked_staff_context(db, context, request)
+    yield current
+    # Function-scoped teardown runs after serialization and before DB commit/send.
+    resume_context(db, current, request)
+
+
+StaffReadContext = Annotated[ExecutionContext, Depends(staff_read_context, scope="function")]

@@ -330,9 +330,12 @@ def execute(db, context, aid, request):
     row = get_owned(db, ToolApproval, context, aid, refresh=True)
     if row.requested_by != context.user_id:
         raise forbidden()
-    expire(db, row, request)
-    if row.status not in {"APPROVED", "EXECUTED"}:
-        db.commit()
+    # This initial read is not locked. Never mutate it here: a concurrent
+    # executor may already have consumed the approval. The locked preflight
+    # below repeats expiry and authority checks before reserving an execution.
+    if row.status not in {"APPROVED", "EXECUTED"} or (
+        row.status == "APPROVED" and row.expires_at <= datetime.now(UTC)
+    ):
         raise AppError(409, "approval_not_executable", "Approval is not executable")
     data = ToolCall(
         arguments=arguments(row, request),

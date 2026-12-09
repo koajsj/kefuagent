@@ -15,6 +15,7 @@ from support_agent.public_schemas import (
     PublicInfo,
     PublicMessage,
     PublicRun,
+    VisitorLifecycle,
     VisitorMessageReceipt,
     VisitorOut,
     VisitorTurn,
@@ -22,7 +23,7 @@ from support_agent.public_schemas import (
 from support_agent.security_schemas import BootstrapInput, BootstrapOut, VisitorStart
 from support_agent.services import public_delivery as delivery
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned, list_owned
+from support_agent.services.resources import get_owned, list_owned, reject_source_contention
 from support_agent.tool_protocol import AgentTurnOut
 
 router = APIRouter(tags=["Public delivery"])
@@ -80,10 +81,45 @@ def widget_bootstrap(pid: UUID, data: BootstrapInput, request: Request, db: Data
 
 
 def visitor(pid: UUID, sid: UUID, request: Request, db: Database):
-    return delivery.authenticate(db, pid, sid, request)
+    with reject_source_contention():
+        return delivery.authenticate(db, pid, sid, request, nowait=True)
 
 
 Visitor = Annotated[object, Depends(visitor)]
+
+
+def reviewed_visitor(request: Request, db: Database, context: Visitor):
+    with reject_source_contention():
+        current = delivery.delivery_guard(db, context, request, nowait=True)
+        yield current
+        # Function-scoped teardown runs after the response model is serialized.
+        delivery.resume_visitor(db, current, request, nowait=True)
+
+
+ReviewedVisitor = Annotated[object, Depends(reviewed_visitor, scope="function")]
+
+
+def feedback_writer(request: Request, db: Database, context: Visitor):
+    with reject_source_contention():
+        # Take the write lock first. Export review also locks the conversation
+        # to protect its feedback set, even before the first rating exists.
+        get_owned(db, Conversation, context, context.conversation_id, lock=True, nowait=True)
+    yield from reviewed_visitor(request, db, context)
+
+
+FeedbackWriter = Annotated[object, Depends(feedback_writer, scope="function")]
+
+
+def lifecycle_context(pid: UUID, sid: UUID, request: Request, db: Database):
+    yield from delivery.lifecycle_review(db, pid, sid, request)
+
+
+LifecycleContext = Annotated[dict, Depends(lifecycle_context, scope="function")]
+
+
+@router.get("/public/{pid}/sessions/{sid}/lifecycle", response_model=VisitorLifecycle)
+def lifecycle(context: LifecycleContext):
+    return context
 
 
 @router.post(
@@ -108,11 +144,17 @@ def history(
     offset: int = Query(0, ge=0),
     after: UUID | None = None,
     before: UUID | None = None,
+    message_ids: list[UUID] | None = Query(None, alias="id", min_length=1, max_length=100),
 ):
-    rows = delivery.history(db, context, request, limit, offset, after=after, before=before)
+    rows = delivery.history(
+        db, context, request, limit, offset, after=after, before=before, message_ids=message_ids
+    )
     conversation = get_owned(db, Conversation, context, context.conversation_id)
     response.headers["X-Conversation-Status"] = conversation.status
     response.headers["X-Support-State"] = conversation.support_state
+    response.headers["X-Conversation-Version"] = str(conversation.version)
+    with reject_source_contention():
+        delivery.resume_visitor(db, context, request, nowait=True)
     return rows
 
 
@@ -122,12 +164,10 @@ def end(request: Request, db: Database, context: Visitor):
 
 
 @router.get("/public/{pid}/sessions/{sid}/status", response_model=PublicRun | None)
-def status(request: Request, db: Database, context: Visitor):
-
+def status(request: Request, db: Database, context: ReviewedVisitor):
     from support_agent.models import ModelCall
     from support_agent.services.chat import reconcile_expired
 
-    context = delivery.delivery_guard(db, context, request)
     row = db.scalar(
         select(ModelCall)
         .where(
@@ -135,10 +175,12 @@ def status(request: Request, db: Database, context: Visitor):
             ModelCall.conversation_id == context.conversation_id,
             ModelCall.visitor_session_id == context.public_session_id,
         )
-        .order_by(ModelCall.created_at.desc())
+        .order_by(ModelCall.created_at.desc(), ModelCall.id.desc())
         .limit(1)
     )
-    return reconcile_expired(db, context, [row], request)[0] if row else None
+    if row is None:
+        return None
+    return reconcile_expired(db, context, [row], request, nowait=True)[0]
 
 
 @router.post(
@@ -158,8 +200,7 @@ def stream_turn(data: VisitorTurn, request: Request, db: Database, context: Visi
 
 
 @router.get("/public/{pid}/sessions/{sid}/feedback", response_model=FeedbackOut | None)
-def feedback(db: Database, request: Request, context: Visitor):
-    context = delivery.delivery_guard(db, context, request)
+def feedback(db: Database, context: ReviewedVisitor):
     return db.scalar(
         select(VisitorFeedback).where(
             VisitorFeedback.tenant_id == context.tenant_id,
@@ -169,8 +210,7 @@ def feedback(db: Database, request: Request, context: Visitor):
 
 
 @router.post("/public/{pid}/sessions/{sid}/feedback", response_model=FeedbackOut)
-def rate(data: FeedbackInput, db: Database, request: Request, context: Visitor):
-    context = delivery.delivery_guard(db, context, request)
+def rate(data: FeedbackInput, db: Database, request: Request, context: FeedbackWriter):
     row = db.scalar(
         select(VisitorFeedback).where(
             VisitorFeedback.tenant_id == context.tenant_id,

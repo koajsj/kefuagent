@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from threading import BoundedSemaphore
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -110,11 +111,45 @@ def validate_base_url(url, allowed_hosts):
     raise AppError(422, "invalid_provider_url", "Use an approved HTTPS provider hostname and path")
 
 
+def check_dispatch_cutoff(cutoff):
+    if cutoff is not None and datetime.now(UTC) >= cutoff:
+        raise ProviderFailure("provider_dispatch_window_expired", attempts=0)
+
+
+class DispatchStream(httpcore.NetworkStream):
+    """Check a paid request's cutoff after DNS and TLS, before any HTTP bytes."""
+
+    def __init__(self, stream, cutoff):
+        self.stream = stream
+        self.cutoff = cutoff
+
+    def read(self, max_bytes, timeout=None):
+        return self.stream.read(max_bytes, timeout)
+
+    def write(self, buffer, timeout=None):
+        if buffer and self.cutoff is not None:
+            check_dispatch_cutoff(self.cutoff)
+            # Subsequent writes may follow a partial dispatch and cannot report zero attempts.
+            self.cutoff = None
+        self.stream.write(buffer, timeout)
+
+    def close(self):
+        self.stream.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self.stream = self.stream.start_tls(ssl_context, server_hostname, timeout)
+        return self
+
+    def get_extra_info(self, info):
+        return self.stream.get_extra_info(info)
+
+
 class PublicNetworkBackend(httpcore.SyncBackend):
     """Resolve once, reject every non-public answer, connect the checked IP; TLS retains hostname."""
 
-    def __init__(self, private_hosts=()):
+    def __init__(self, private_hosts=(), *, dispatch_not_after=None):
         self.private_hosts = frozenset(private_hosts)
+        self.dispatch_not_after = dispatch_not_after
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         try:
@@ -143,7 +178,17 @@ class PublicNetworkBackend(httpcore.SyncBackend):
 
         if not addresses or any(not permitted(addr) for addr in addresses):
             raise ProviderFailure("unsafe_endpoint", attempts=0)
-        return super().connect_tcp(addresses[0], port, timeout, local_address, socket_options)
+        stream = super().connect_tcp(addresses[0], port, timeout, local_address, socket_options)
+        return (
+            DispatchStream(stream, self.dispatch_not_after) if self.dispatch_not_after else stream
+        )
+
+
+def usage_tokens(usage, key):
+    value = usage.get(key)
+    if value is not None and (type(value) is not int or not 0 <= value <= 1000000000):
+        raise ValueError
+    return value
 
 
 def parse_completion(body, attempts, *, allow_tools=False):
@@ -158,15 +203,15 @@ def parse_completion(body, attempts, *, allow_tools=False):
         if not isinstance(usage, dict):
             raise ValueError
 
-        def tokens(key):
-            number = usage.get(key)
-            if number is not None and (type(number) is not int or not 0 <= number <= 1000000000):
-                raise ValueError
-            return number
-
         # A truncated/invalid completion can still report valid billable usage.
-        input_tokens = tokens("prompt_tokens")
-        output_tokens = tokens("completion_tokens")
+        invalid_input = False
+        try:
+            input_tokens = usage_tokens(usage, "prompt_tokens")
+        except ValueError:
+            invalid_input = True
+        output_tokens = usage_tokens(usage, "completion_tokens")
+        if invalid_input:
+            raise ValueError
         if not isinstance(value.get("choices"), list):
             raise ValueError
         choice = value["choices"][0]
@@ -222,10 +267,13 @@ def parse_embedding(body, attempts):
     tokens = None
     try:
         value = json.loads(body)
-        usage = value.get("usage", {})
-        tokens = usage.get("prompt_tokens")
-        if tokens is not None and (type(tokens) is not int or not 0 <= tokens <= 1000000000):
+        if not isinstance(value, dict):
             raise ValueError
+        usage = value.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                raise ValueError
+            tokens = usage_tokens(usage, "prompt_tokens")
         data = value["data"]
         if len(data) != 1 or data[0].get("index") != 0:
             raise ValueError
@@ -238,7 +286,7 @@ def parse_embedding(body, attempts):
         ):
             raise ValueError
         return Completion("", tokens, 0, attempts, embedding=tuple(vector))
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         raise ProviderFailure("invalid_embedding", attempts, tokens, 0) from None
 
 
@@ -262,7 +310,16 @@ class OpenAICompatibleProvider:
             _PROVIDER_SLOTS.release()
 
     def _complete_bounded(
-        self, *, base_url, api_key, model, messages, runtime, tools=None, embedding_input=None
+        self,
+        *,
+        base_url,
+        api_key,
+        model,
+        messages,
+        runtime,
+        tools=None,
+        embedding_input=None,
+        before_dispatch=None,
     ):
         validate_base_url(base_url, self.allowed_hosts)
         payload = json.dumps(
@@ -278,18 +335,25 @@ class OpenAICompatibleProvider:
                 "embedding_input": embedding_input,
             }
         ).encode()
+        timeout = runtime["timeout_seconds"]
+        dispatch_not_after = ""
+        if before_dispatch is not None:
+            # The slot and serialized payload are ready before the last database authorization.
+            timeout, cutoff = before_dispatch()
+            dispatch_not_after = cutoff.isoformat()
         try:
             result = subprocess.run(
                 [
                     sys.executable,
                     "-c",
                     "import signal,runpy,sys;signal.alarm(int(sys.argv[1]));runpy.run_module('support_agent.providers',run_name='__main__')",
-                    str(runtime["timeout_seconds"]),
+                    str(timeout),
+                    dispatch_not_after,
                 ],
                 input=payload,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=runtime["timeout_seconds"],
+                timeout=timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -316,7 +380,16 @@ class OpenAICompatibleProvider:
             raise ProviderFailure("invalid_response", attempts=None) from None
 
     def complete_in_process(
-        self, *, base_url, api_key, model, messages, runtime, tools=None, embedding_input=None
+        self,
+        *,
+        base_url,
+        api_key,
+        model,
+        messages,
+        runtime,
+        tools=None,
+        embedding_input=None,
+        dispatch_not_after=None,
     ):
         validate_base_url(base_url, self.allowed_hosts)
         timeout = runtime["timeout_seconds"]
@@ -359,7 +432,9 @@ class OpenAICompatibleProvider:
         # TLS verification enabled, no proxies, redirects or environment config.
         with httpcore.ConnectionPool(
             ssl_context=ssl.create_default_context(),
-            network_backend=PublicNetworkBackend(self.private_hosts),
+            network_backend=PublicNetworkBackend(
+                self.private_hosts, dispatch_not_after=dispatch_not_after
+            ),
             retries=0,
             max_connections=1,
         ) as pool:
@@ -367,6 +442,7 @@ class OpenAICompatibleProvider:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ProviderFailure("timeout", attempt - 1)
+                check_dispatch_cutoff(dispatch_not_after)
                 try:
                     with pool.stream(
                         "POST",
@@ -424,9 +500,12 @@ def main():
         payload = json.loads(sys.stdin.buffer.read(262145))
         allowed_hosts = payload.pop("allowed_hosts")
         private_hosts = payload.pop("private_hosts", [])
+        cutoff = sys.argv[2] if len(sys.argv) > 2 else ""
         result = OpenAICompatibleProvider(
             allowed_hosts, private_hosts=private_hosts
-        ).complete_in_process(**payload)
+        ).complete_in_process(
+            **payload, dispatch_not_after=datetime.fromisoformat(cutoff) if cutoff else None
+        )
         print(json.dumps(asdict(result), ensure_ascii=False))
     except ProviderFailure as exc:
         print(

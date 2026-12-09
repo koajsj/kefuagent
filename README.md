@@ -67,7 +67,7 @@ uv run python -m support_agent.cli setup
 uv run uvicorn support_agent.main:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers
 ```
 
-打开 <http://127.0.0.1:8000>；浏览器地址须与 `WEB_ORIGIN` 一致。已有数据库先备份，配置和首次使用详见[快速开始](docs/QUICK_START.md)。正式 React 资源随 Python 包交付，运行服务无需 Node；未构建时暂时回退旧界面。
+打开 <http://127.0.0.1:8000>。浏览器地址须与 `WEB_ORIGIN` 一致。配置和首次使用见[快速开始](docs/QUICK_START.md)。正式 React 资源须在打包前构建，运行服务无需 Node。开发模式缺少完整入口时会记录警告并启用旧界面。生产模式会拒绝缺少入口或其直接引用资源的交付包。
 
 Dockerfile 提供 Node 构建阶段，Compose 及生产配置、权限、备份和恢复要求见[部署指南](docs/DEPLOYMENT.md)。部署方应先检查配置和数据库授权；Docker 实际运行及生产环境尚未完成验收。
 
@@ -90,6 +90,8 @@ git diff --check
 
 检查覆盖 Ruff、Python AST、离线迁移/RLS 声明、TypeScript、JavaScript 模块和 HTML 资源、Markdown 链接及敏感文件。CI 同样仅执行静态检查，不启动数据库或构建。真实权限、并发、浏览器与模型效果须单独授权确认，静态通过不代表运行时通过。以下历史阶段记录只保留当时证据，不是当前执行指令。
 
+需要严格避开离线 SQL 渲染和本地 `.env` 时，使用已安装的 Python 环境，分别给 `scripts/check.py` 加 `--skip-offline-sql`，给 `scripts/check_delivery.py` 加 `--skip-local-config`。两项脚本会报告对应的 `NOT_RUN`。
+
 ## 文档
 
 - [首次使用](docs/FIRST_RUN.md) · [前端与 Demo](docs/FRONTEND.md) · [网站集成](docs/WEBSITE_INTEGRATION.md)
@@ -103,6 +105,6 @@ git diff --check
 - [开源源码研究与选择性优化](docs/COMPREHENSIVE_AUDIT_AND_UPGRADE.md)
 - [产品质量专项验收](docs/PRODUCT_QUALITY_ACCEPTANCE.md) · [人工发布清单](docs/RELEASE_ACCEPTANCE.md) · [静态质量审查边界](docs/QUALITY_REVIEW.md)
 
-当前源码要求迁移 `0020_conversation_idempotency`，0013–0020 均未在本轮应用；历史迁移保持不变。0020 为员工会话创建增加持久幂等标识，`POST /conversations` 现在要求 UUID `idempotency_key`，外部客户端须同步；兼容性与升级闸门见[部署说明](docs/DEPLOYMENT.md#会话创建幂等升级0020未执行)。已有客户、工单、站内提醒、附件与有来源的客户记忆成果保留，没有修改历史数据库。升级前须另行授权、备份并审查迁移，不能直接用旧库启动新代码。成员已读游标、人工期访客消息与个人记忆使用记录继续保留；产品化进度、明确未实现项与运行边界见[实施矩阵](docs/PRODUCTIZATION.md)；安全专项及未解除阻断见[专项记录](docs/DEEP_AUDIT_REPORT.md#专项-b核心产品能力2026-11-10)。
+当前源码要求迁移 `0021_accounting_precision`。0021 扩展累计 Token 和超额金额的存储范围，尚未应用，升级闸门见[模型结算列宽升级](docs/DEPLOYMENT.md#模型结算列宽升级0021未执行)。0020 为员工会话创建增加持久幂等标识，`POST /conversations` 现在要求 UUID `idempotency_key`，外部客户端须同步；兼容性见[会话创建幂等升级](docs/DEPLOYMENT.md#会话创建幂等升级0020未执行)。升级前须另行授权、备份并审查迁移。已有客户、工单、站内提醒、附件、成员已读游标、人工期访客消息与有来源的客户记忆继续保留；产品化进度及运行边界见[实施矩阵](docs/PRODUCTIZATION.md)；安全专项及未解除阻断见[专项记录](docs/DEEP_AUDIT_REPORT.md#专项-b核心产品能力2026-11-10)。
 
 项目采用 [MIT License](LICENSE)，第三方依赖许可证见[依赖授权记录](docs/DEPENDENCY_LICENSES.md)。

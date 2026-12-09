@@ -2,30 +2,70 @@
 
 import fcntl
 import os
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
+
+MAX_OBJECT_BYTES = 5 * 1024 * 1024
+
+
+class StorageLocationChanged(OSError):
+    pass
 
 
 class LocalDocumentStorage:
     def __init__(self, root):
         self.root = Path(root).absolute()
 
-    def _directory(self, tenant_id):
+    def _directory(self, tenant_id, *, create):
         # Deployment owns the root and its ancestors; refuse symlink substitution at each open.
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             name = str(UUID(str(tenant_id)))
-            try:
-                os.mkdir(name, mode=0o700, dir_fd=root_fd)
-            except FileExistsError:
-                pass
+            if create:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
             return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         finally:
             os.close(root_fd)
 
-    def write(self, tenant_id, document_id, content):
-        fd = self._directory(tenant_id)
+    def _location(self, fd):
+        stat = os.fstat(fd)
+        identity = os.fsencode(self.root) + f":{stat.st_dev}:{stat.st_ino}".encode()
+        return "local:" + sha256(identity).hexdigest()
+
+    def register_location(self, tenant_id):
+        fd = self._directory(tenant_id, create=True)
+        try:
+            return self._location(fd)
+        finally:
+            os.close(fd)
+
+    def _bound_directory(self, tenant_id, expected_location):
+        try:
+            fd = self._directory(tenant_id, create=False)
+        except FileNotFoundError:
+            raise StorageLocationChanged("Registered private storage is missing") from None
+        try:
+            if self._location(fd) != expected_location:
+                raise StorageLocationChanged("Registered private storage location changed")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def write(self, tenant_id, document_id, content, *, expected_location=None):
+        if not content or len(content) > MAX_OBJECT_BYTES:
+            raise OSError("Private object size exceeded")
+        fd = (
+            self._directory(tenant_id, create=True)
+            if expected_location is None
+            else self._bound_directory(tenant_id, expected_location)
+        )
         try:
             # Serialize publishers/recovery, including a process killed mid-write.
             # The deterministic pending path belongs to the same committed UUID row.
@@ -33,7 +73,7 @@ class LocalDocumentStorage:
             name = str(UUID(str(document_id)))
             pending = f".{name}.pending"
             try:
-                existing = self.read(tenant_id, document_id)
+                existing = self._read(fd, name)
             except FileNotFoundError:
                 existing = None
             if existing is not None:
@@ -62,19 +102,22 @@ class LocalDocumentStorage:
             os.close(fd)
 
     def read(self, tenant_id, document_id):
-        fd = self._directory(tenant_id)
+        fd = self._directory(tenant_id, create=False)
         try:
-            f = os.open(str(UUID(str(document_id))), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-            with os.fdopen(f, "rb") as stream:
-                content = stream.read(5242881)
-                if len(content) > 5242880:
-                    raise OSError("Storage size exceeded")
-                return content
+            return self._read(fd, str(UUID(str(document_id))))
         finally:
             os.close(fd)
 
-    def delete(self, tenant_id, document_id):
-        fd = self._directory(tenant_id)
+    def _read(self, fd, name):
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        with os.fdopen(f, "rb") as stream:
+            content = stream.read(MAX_OBJECT_BYTES + 1)
+            if len(content) > MAX_OBJECT_BYTES:
+                raise OSError("Storage size exceeded")
+            return content
+
+    def delete(self, tenant_id, document_id, *, expected_location):
+        fd = self._bound_directory(tenant_id, expected_location)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             name = str(UUID(str(document_id)))

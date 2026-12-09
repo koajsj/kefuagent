@@ -69,6 +69,7 @@ export function seed(): State {
       {
         id: uuid(),
         role: "assistant",
+        agent_config_id: agentId,
         content:
           "你好，这里是离线演示客服。星河团队服务支持创建工作区、导入知识文档和发布客服入口。所有数据均为虚构，不会调用真实模型。",
         created_at: now(),
@@ -78,8 +79,8 @@ export function seed(): State {
             chunk_id: "demo-chunk",
             document_id: "demo-doc",
             document_name: "星河服务指南.md",
-            quote: "团队服务支持创建工作区、导入知识文档和发布客服入口。",
-            content: "团队服务支持创建工作区、导入知识文档和发布客服入口。",
+            quote: "团队工作区支持文档知识库、人工协作和网站客服接入。",
+            content: "团队工作区支持文档知识库、人工协作和网站客服接入。",
           },
         ],
       },
@@ -162,11 +163,21 @@ export function seed(): State {
           knowledge_base_id: kbId,
           filename: "星河服务指南.md",
           status: "ready",
-          chunk_count: 3,
+          chunk_count: 1,
+          generation: 1,
+          is_published: true,
           error_category: null,
           created_at: now(),
+          updated_at: now(),
         },
       ],
+      "document-chunks": [{
+        id: "demo-chunk", root_chunk_id: "demo-chunk", tenant_id: tenantId, document_id: "demo-doc",
+        generation: 1, position: 0, revision: 1, is_current: true, is_deleted: false,
+        revised_by: null, revision_reason: null, created_at: now(),
+        content: "虚构演示资料。团队工作区支持文档知识库、人工协作和网站客服接入。",
+        page: null, section: null,
+      }],
       tools: [
         {
           id: "70000000-0000-4000-8000-000000000001",

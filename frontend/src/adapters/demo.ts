@@ -1,6 +1,7 @@
 import type { Adapter, RequestOptions, Row } from "../types";
 import { sessionState } from "./storage";
 const KEY = "kefu.react.demo.v1";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import {
   uuid,
   now,
@@ -44,6 +45,7 @@ class DemoAdapter implements Adapter {
   private documentChunks(doc: Row): Row[] {
     doc.generation ||= 1;
     doc.is_published ??= doc.id === "demo-doc";
+    doc.updated_at ??= doc.created_at;
     const tenant = doc.tenant_id || this.tenant;
     const chunks = (this.state.tables["document-chunks"] ||= []);
     if (!chunks.some((row) => row.tenant_id === tenant && row.document_id === doc.id && row.generation === doc.generation)) {
@@ -56,7 +58,42 @@ class DemoAdapter implements Adapter {
         page: null, section: null,
       });
     }
-    return chunks.filter((row) => row.tenant_id === tenant && row.document_id === doc.id);
+    const documentChunks = chunks.filter((row) => row.tenant_id === tenant && row.document_id === doc.id);
+    doc.chunk_count = documentChunks.filter((row) => row.generation === doc.generation && row.is_current && !row.is_deleted).length;
+    return documentChunks;
+  }
+  private sourcesAvailable(citations: unknown, tenant: string, configId: unknown): boolean {
+    if (!Array.isArray(citations)) return false;
+    if (!citations.length) return true;
+    if (typeof configId !== "string" || !this.rowsForTenant("agent-configs", tenant).some((agent) => agent.id === configId && agent.enabled)) return false;
+    const allowed = this.state.bindings[configId] || [];
+    return citations.every((citation) => {
+      if (!citation || typeof citation.document_id !== "string" || typeof citation.chunk_id !== "string" || typeof citation.quote !== "string" || !citation.quote) return false;
+      const doc = this.rowsForTenant("documents", tenant).find((row) => row.id === citation.document_id);
+      if (!doc || doc.status !== "ready" || !allowed.includes(doc.knowledge_base_id)) return false;
+      if (!this.rowsForTenant("knowledge-bases", tenant).some((base) => base.id === doc.knowledge_base_id && base.status === "active")) return false;
+      const chunks = this.rowsForTenant("document-chunks", tenant);
+      return (doc.is_published ?? doc.id === "demo-doc") === true && chunks.some((chunk) => chunk.document_id === doc.id && chunk.id === citation.chunk_id && chunk.generation === (doc.generation || 1) && chunk.is_current && !chunk.is_deleted && typeof chunk.content === "string" && chunk.content.includes(citation.quote));
+    });
+  }
+  private messageView(message: Row, tenant: string): Row {
+    if (message.role === "user") return message;
+    const call = this.rowsForTenant("model-calls", tenant).find((row) => row.id === message.model_call_id);
+    const citations = message.citations ?? message.metadata?.citations ?? [];
+    const configId = message.agent_config_id ?? call?.agent_config_id;
+    if (this.sourcesAvailable(citations, tenant, configId) && this.sourcesAvailable(message.metadata?.citations ?? [], tenant, configId) && (!call || this.sourcesAvailable(call.citations ?? [], tenant, configId))) return message;
+    return { id: message.id, role: message.role, created_at: message.created_at, model_call_id: message.model_call_id,
+      source: message.source, content: "[知识来源已失效或无法确认]", citations: [], metadata: { redacted: true } };
+  }
+  private callView(call: Row, tenant: string): Row {
+    if (this.sourcesAvailable(call.citations ?? [], tenant, call.agent_config_id) && this.sourcesAvailable(call.assistant_message?.citations ?? [], tenant, call.agent_config_id) && this.sourcesAvailable(call.assistant_message?.metadata?.citations ?? [], tenant, call.agent_config_id)) return call;
+    return { id: call.id, call_id: call.call_id, model_call_id: call.model_call_id, message_id: call.message_id,
+      conversation_id: call.conversation_id, request_id: call.request_id, created_at: call.created_at,
+      model: call.model, provider: call.provider, status: "unresolved", phase: "completed", error_category: "evidence_changed",
+      answer: "[知识来源已失效或无法确认]", content: "[知识来源已失效或无法确认]", citations: [], grounded: false,
+      assistant_message: call.assistant_message ? { id: call.assistant_message.id, role: "assistant", created_at: call.assistant_message.created_at,
+        content: "[知识来源已失效或无法确认]", citations: [], metadata: { redacted: true } } : undefined,
+      tool_results: [], input_tokens: call.input_tokens ?? null, output_tokens: call.output_tokens ?? null };
   }
   async request<T = any>(
     path: string,
@@ -129,7 +166,7 @@ class DemoAdapter implements Adapter {
       limits: { model_steps: 5, tool_calls: 4, seconds: 120 }, monetary_budget_enforcement: "BLOCKED",
     };
     if (pathname === "/administration") return {
-      deployment_mode: "single_enterprise_private", required_revision: "0020_conversation_idempotency", storage_backend: "static_demo_no_files",
+      deployment_mode: "single_enterprise_private", required_revision: "0021_accounting_precision", storage_backend: "static_demo_no_files",
       external_models_enabled: false, automatic_migrations: false, backup_last_verified_at: null,
       backup_mode: "not_applicable_to_demo", worker: "NOT_RUN",
       retention: { conversations_days: null, visitors_days: null, calls_days: null, audit_days: null },
@@ -144,7 +181,7 @@ class DemoAdapter implements Adapter {
       return this.attachments(c.id, parts[3], method, options, query, false);
     }
     if (parts[0] === "conversations" && !parts[1] && method === "POST") {
-      if (typeof body.idempotency_key !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.idempotency_key)) fail(422, "validation_error", "新会话需要 UUID 请求标识。");
+      if (typeof body.idempotency_key !== "string" || !UUID_PATTERN.test(body.idempotency_key)) fail(422, "validation_error", "新会话需要 UUID 请求标识。");
       if ((body.subject !== undefined && typeof body.subject !== "string") || (body.channel !== undefined && typeof body.channel !== "string")) fail(422, "validation_error", "会话标题和渠道必须是文字。");
       const subject = (body.subject ?? "新会话").trim(), channel = (body.channel ?? "api").trim();
       if (!subject || subject.length > 160 || !/^[a-z][a-z0-9_-]{0,39}$/.test(channel)) fail(422, "validation_error", "会话标题或渠道无效。");
@@ -190,6 +227,13 @@ class DemoAdapter implements Adapter {
       }
       if (table === "customers" && parts[2] === "memories") {
         const memories = this.rows("customer-memories").filter((m) => m.customer_id === row.id);
+        const visitorSource = (message: Row | undefined, conversationId: string) => {
+          const conversation = this.rows("conversations").find((item) => item.id === conversationId);
+          const visitorId = message?.metadata?.visitor_session_id;
+          return conversation?.channel === "public" && message?.role === "user" &&
+            typeof visitorId === "string" && state.visitors.some((visitor) =>
+              visitor.id === visitorId && visitor.conversation_id === conversationId && visitor.tenant_id === this.tenant);
+        };
         if (parts[3] && parts[4] === "forget" && method === "POST") {
           const memory = memories.find((m) => m.id === parts[3]) || fail(404, "not_found", "引用不存在。");
           if (memory.version !== body.expected_version) fail(409, "version_conflict", "引用已变化。");
@@ -201,7 +245,7 @@ class DemoAdapter implements Adapter {
           const message = Object.entries(state.messages).flatMap(([cid, rows]) => rows.map((m): Row => ({ ...m, conversation_id: cid }))).find((m) => m.id === body.source_message_id) || fail(404, "not_found", "来源消息不存在。");
           own("conversations", message.conversation_id);
           const linked = this.rows("conversation-customers").some((link) => link.customer_id === row.id && link.conversation_id === message.conversation_id);
-          if (!linked || message.role !== "user" || !body.content?.trim() || !message.content.includes(body.content) || body.content.length > 500 || !Number.isInteger(body.lifetime_days) || body.lifetime_days < 1 || body.lifetime_days > 365) fail(422, "memory_source_mismatch", "需要已关联会话的客户原话和有效天数。");
+          if (!linked || !visitorSource(message, message.conversation_id) || !body.content?.trim() || !message.content.includes(body.content) || body.content.length > 500 || !Number.isInteger(body.lifetime_days) || body.lifetime_days < 1 || body.lifetime_days > 365) fail(422, "memory_source_mismatch", "需要已关联会话中可确认的访客原话和有效天数。");
           // Fictional session-only digest substitutes no cryptographic or production guarantee.
           const digest = [...body.content].reduce((hash, char) => Math.imul(hash ^ char.charCodeAt(0), 16777619), 2166136261).toString(16);
           const existing = memories.find((m) => m.source_message_id === message.id && m.demo_digest === digest);
@@ -212,7 +256,11 @@ class DemoAdapter implements Adapter {
           if (memories.filter((m) => !m.deleted_at && m.expires_at > now()).length >= 100) fail(409, "customer_memory_limit", "引用数量已达上限。");
           return create("customer-memories", { customer_id: row.id, source_conversation_id: message.conversation_id, source_message_id: message.id, content: body.content, demo_digest: digest, confirmed_by: userId, version: 1, deleted_at: null, expires_at: new Date(Date.now() + body.lifetime_days * 86400000).toISOString() });
         }
-        return this.page(memories.filter((m) => row.memory_enabled && row.status === "active" && !m.deleted_at && m.expires_at > now()), query);
+        return this.page(memories.filter((m) => row.memory_enabled && row.status === "active" && !m.deleted_at && m.expires_at > now()).map((memory) => {
+          const source = (state.messages[memory.source_conversation_id] || []).find((message) => message.id === memory.source_message_id);
+          const source_verified = visitorSource(source, memory.source_conversation_id);
+          return { ...memory, source_verified, content: source_verified ? memory.content : null };
+        }), query);
       }
       if (method === "DELETE") fail(409, "customer_erasure_blocked", "整体擦除需要完整的来源与历史影响计划。");
       if (table === "customers" && parts[2] === "activity") {
@@ -306,12 +354,13 @@ class DemoAdapter implements Adapter {
           demo_import: true,
         });
       state.bindings[agent.id] ||= [base.id];
+      this.documentChunks(doc);
       return {
         knowledge_base_id: base.id,
         document_id: doc.id,
         agent_config_id: agent.id,
         document_status: doc.status,
-        document_published: doc.is_published !== false,
+        document_published: doc.is_published,
         created,
         offline: true,
       };
@@ -415,25 +464,29 @@ class DemoAdapter implements Adapter {
           "visitor_authentication_required",
           "演示访客会话已失效，请重新开始。",
         );
+      const resource = parts[4];
+      if (resource === "lifecycle" && method === "GET")
+        return { status: visitor.ended_at ? "ended" : "active" };
+      if (visitor.ended_at)
+        fail(401, "visitor_authentication_required", "演示访客会话已结束。");
       const conversation = state.tables.conversations.find(
         (c) => c.id === visitor.conversation_id,
       )!;
-      const resource = parts[4];
       if (resource === "attachments") return this.attachments(conversation.id, parts[5], method, options, query, true);
       if (resource === "messages") {
         options.onHeaders?.(
-          new Headers({ "X-Conversation-Status": conversation.status, "X-Support-State": conversation.support_state }),
+          new Headers({ "X-Conversation-Status": conversation.status, "X-Support-State": conversation.support_state, "X-Conversation-Version": String(conversation.version) }),
         );
         if (method === "POST") {
-          if (!["waiting", "human"].includes(conversation.support_state)) fail(409, "human_handling_inactive", "会话状态已变化，请重试。");
-          return this.turn(conversation, { ...body, agent_config_id: pub.agent_config_id }, options, visitor.id);
+          return this.turn(conversation, { ...body, agent_config_id: pub.agent_config_id }, options, visitor.id, true);
         }
+        if (query.has("revalidate")) return this.historyByIds(conversation.id, query, conversation.tenant_id).map(({ metadata, ...message }) => message);
         return this.history(conversation.id, query).map(
           ({ metadata, ...m }) => m,
         );
       }
       if (resource === "end") {
-        visitor.expires_at = now();
+        visitor.ended_at = now();
         conversation.status = "closed";
         return null;
       }
@@ -442,12 +495,12 @@ class DemoAdapter implements Adapter {
           visitor.feedback = { ...body, created_at: now() };
         return visitor.feedback || null;
       }
-      if (resource === "status")
-        return (
-          this.rowsForTenant("model-calls", pub.tenant_id)
+      if (resource === "status") {
+        const call = this.rowsForTenant("model-calls", pub.tenant_id)
             .filter((c) => c.conversation_id === conversation.id)
-            .at(-1) || null
-        );
+            .at(-1);
+        return call ? this.callView(call, pub.tenant_id) : null;
+      }
       if (resource === "turns")
         return this.turn(
           conversation,
@@ -517,14 +570,16 @@ class DemoAdapter implements Adapter {
           demo_notice: "仅演示上传状态，不解析文件正文。",
         });
       }
-      return this.page(
-        this.rows("documents").filter((d) => d.knowledge_base_id === parts[1]),
-        query,
-      );
+      const documents = this.rows("documents").filter((d) => d.knowledge_base_id === parts[1]);
+      for (const document of documents) this.documentChunks(document);
+      return this.page(documents, query);
     }
     if (parts[0] === "knowledge-bases" && parts[2] === "search") {
       own("knowledge-bases", parts[1]);
-      return this.rows("documents").filter((doc) => doc.knowledge_base_id === parts[1] && doc.status === "ready" && doc.is_published !== false).flatMap((doc) => this.documentChunks(doc).filter((chunk) => chunk.generation === doc.generation && chunk.is_current && !chunk.is_deleted).map((chunk) => ({ chunk_id: chunk.id, document_id: doc.id, document_name: doc.filename, content: chunk.content, score: 1, strategy: "static-demo", page: chunk.page, section: chunk.section, generation: chunk.generation }))).slice(0, Math.min(10, Number(body.limit) || 6));
+      return this.rows("documents").filter((doc) => doc.knowledge_base_id === parts[1] && doc.status === "ready").flatMap((doc) => {
+        const chunks = this.documentChunks(doc);
+        return doc.is_published ? chunks.filter((chunk) => chunk.generation === doc.generation && chunk.is_current && !chunk.is_deleted).map((chunk) => ({ chunk_id: chunk.id, document_id: doc.id, document_name: doc.filename, content: chunk.content, score: 1, strategy: "static-demo", page: chunk.page, section: chunk.section, generation: chunk.generation })) : [];
+      }).slice(0, Math.min(10, Number(body.limit) || 6));
     }
     if (parts[0] === "documents" && parts[2] === "publication") {
       const doc = own("documents", parts[1]);
@@ -570,9 +625,12 @@ class DemoAdapter implements Adapter {
     }
     if (parts[0] === "documents" && parts[2] === "reprocess") {
       const doc = own("documents", parts[1]);
+      if (doc.generation !== body.expected_generation || doc.updated_at !== body.expected_updated_at)
+        fail(409, "document_changed", "文档已变化，请刷新。");
       this.documentChunks(doc);
       doc.generation++;
       doc.is_published = false;
+      doc.updated_at = now();
       this.documentChunks(doc);
       doc.status = "ready";
       doc.chunk_count = 1;
@@ -630,6 +688,7 @@ class DemoAdapter implements Adapter {
         if (method === "POST") {
           const answer = (state.messages[c.id] || []).find((m) => m.model_call_id === body.call_id && m.role === "assistant");
           if (!answer) fail(409, "answer_unavailable", "只能评价已保存的最终回答。");
+          if (this.messageView(answer, c.tenant_id).metadata?.redacted) fail(409, "answer_unavailable", "回答来源已失效或无法确认，无法提交反馈。");
           if (!["helpful", "not_helpful", "citation_inaccurate", "incomplete", "knowledge_missing", "other"].includes(body.category) || typeof body.comment !== "string" || body.comment.length > 1000) fail(422, "validation_error", "反馈分类或备注无效。");
           const existing = notes.find((n) => n.details?.type === "answer_feedback_v1" && n.details.message_id === answer.id && n.actor_id === userId);
           if (existing) {
@@ -682,22 +741,34 @@ class DemoAdapter implements Adapter {
         return { message_id: cursor.message_id };
       }
       if (sub === "messages") {
-        if (parts[3] && method === "GET") return (state.messages[c.id] || []).find((m) => m.id === parts[3]) || fail(404, "not_found", "来源消息不存在。");
+        if (!parts[3] && method === "GET" && query.has("revalidate")) return this.historyByIds(c.id, query, c.tenant_id);
+        if (parts[3] && method === "GET") return this.messageView((state.messages[c.id] || []).find((m) => m.id === parts[3]) || fail(404, "not_found", "来源消息不存在。"), c.tenant_id);
         if (method === "POST") {
-          if (!body.idempotency_key) fail(422, "validation_error", "消息需要稳定的请求标识。");
-          const actor = userId;
-          const existing = (state.messages[c.id] || []).find((m) => m.idempotency_key === body.idempotency_key && m.created_by === actor);
+          if (typeof body.idempotency_key !== "string" || !UUID_PATTERN.test(body.idempotency_key)) fail(422, "validation_error", "消息需要 UUID 请求标识。");
+          const key = body.idempotency_key.toLowerCase(), role = body.role;
+          const content = typeof body.content === "string" ? body.content.trim() : "";
+          const metadata = body.metadata === undefined ? {} : body.metadata;
+          if (!content || content.length > 32000 || !["user", "assistant", "tool"].includes(role) || !metadata || typeof metadata !== "object" || Array.isArray(metadata) || Object.hasOwn(metadata, "reply_draft_id"))
+            fail(422, "validation_error", "消息内容或字段不符合要求。");
+          const receipt = (row: Row) => {
+            const { idempotency_key: _, ...value } = row;
+            return { ...value, tenant_id: c.tenant_id, conversation_id: c.id, metadata: row.metadata || {}, model_call_id: null, tool_call_id: null };
+          };
+          const existing = (state.messages[c.id] || []).find((m) => m.idempotency_key?.toLowerCase() === key && m.created_by === userId);
           if (existing) {
-            if (existing.content !== body.content || existing.role !== body.role || JSON.stringify(existing.metadata || {}) !== JSON.stringify(body.metadata || {})) fail(409, "idempotency_conflict", "消息标识已用于其他内容。");
-            return existing;
+            const previous = existing.metadata || {};
+            const sameMetadata = Object.keys(previous).length === Object.keys(metadata).length && Object.keys(metadata).every((name) => Object.hasOwn(previous, name) && previous[name] === metadata[name]);
+            if (existing.content.trim() !== content || existing.role !== role || !sameMetadata) fail(409, "idempotency_conflict", "消息标识已用于其他内容。");
+            return receipt(existing);
           }
           if (c.status === "closed")
             fail(409, "conversation_closed", "会话已结束。");
-          const m = { id: uuid(), ...body, created_by: actor, source: "manual", created_at: now() };
+          if (c.channel === "public" && (c.support_state !== "human" || role !== "assistant")) fail(403, "permission_denied", "公开会话仅在人工接管时接受员工回复。");
+          const m = { id: uuid(), idempotency_key: key, role, content, metadata, created_by: userId, source: "manual", created_at: now() };
           (state.messages[c.id] ||= []).push(m);
           c.updated_at = m.created_at;
           this.audit("message", "conversation", c.id);
-          return m;
+          return receipt(m);
         }
         return this.history(c.id, query);
       }
@@ -757,7 +828,7 @@ class DemoAdapter implements Adapter {
         return this.page(
           this.rows("model-calls")
             .filter((call) => call.conversation_id === c.id)
-            .reverse(),
+            .reverse().map((call) => this.callView(call, c.tenant_id)),
           query,
         );
       if (sub === "runs") {
@@ -767,13 +838,13 @@ class DemoAdapter implements Adapter {
         if (parts[4] === "trace") return {
           call_id: call.id, conversation_id: c.id, request_id: call.request_id,
           agent_config_id: call.agent_config_id || agentId, config_version: call.config_version || 1,
-          status: call.status, phase: call.phase || "completed", started_at: call.created_at,
+          status: this.callView(call, c.tenant_id).status, phase: call.phase || "completed", started_at: call.created_at,
           execution_state: "UNKNOWN", lease_expired: false,
           elapsed_ms: null, error_category: null, input_tokens: null, output_tokens: null, usage_complete: false,
           cost: { basis: "deployment_price_estimate_not_invoice", complete: false, unknown_steps: 1, known_subtotals: {}, total: null, currency: null },
           events: [{ kind: "audit", label: "静态演示记录（未调用模型）", status: "simulated", started_at: call.created_at, elapsed_ms: null, input_tokens: null, output_tokens: null }], truncated: false,
         };
-        return call;
+        return this.callView(call, c.tenant_id);
       }
       if (sub === "agent-turns" || sub === "chat")
         return this.turn(c, body, options);
@@ -854,9 +925,9 @@ class DemoAdapter implements Adapter {
         }
         this.audit("update", table, row.id);
         if (table === "agent-configs") Object.assign(state.tables["audit-events"][0].details, { config_version: row.version, changed_fields: changed });
-        return row;
+        return table === "model-calls" ? this.callView(row, row.tenant_id) : row;
       }
-      return row;
+      return table === "model-calls" ? this.callView(row, row.tenant_id) : row;
     }
     if (method === "POST") {
       const safeBody = { ...body };
@@ -895,6 +966,7 @@ class DemoAdapter implements Adapter {
     }
     let rows = this.rows(table);
     if (table === "tools") rows = rows.map((t) => ({ ...t, runtime_bound: false, binding_error: "离线演示未绑定实际工具运行时" }));
+    if (table === "model-calls") rows = rows.map((call) => this.callView(call, call.tenant_id));
     const q = (query.get("q") || "").toLowerCase();
     if (q)
       rows = rows.filter((r) =>
@@ -957,6 +1029,12 @@ class DemoAdapter implements Adapter {
     const index = messages.findIndex((m) => m.id === cursor?.message_id);
     return { ...c, last_activity_at: messages.at(-1)?.created_at || c.created_at, unread_count: messages.slice(index + 1).filter((m) => m.role === "user" && m.created_by !== userId).length };
   }
+  private historyByIds(id: string, query: URLSearchParams, tenant: string) {
+    const ids = query.getAll("id");
+    if (ids.length > 100 || ids.some((value) => !value || value.length > 80)) fail(422, "invalid_message_ids", "一次最多核对 100 条消息。");
+    const requested = new Set(ids);
+    return (this.state.messages[id] || []).filter((message) => requested.has(message.id)).map((message) => this.messageView(message, tenant));
+  }
   private history(id: string, q: URLSearchParams) {
     let rows = this.state.messages[id] || [];
     const after = q.get("after"),
@@ -973,6 +1051,7 @@ class DemoAdapter implements Adapter {
     }
     const size = Number(q.get("limit") || 50),
       offset = Number(q.get("offset") || 0);
+    const tenant = (this.state.tables.conversations || []).find((conversation) => conversation.id === id)?.tenant_id;
     if (
       before ||
       q.get("newest") === "true" ||
@@ -981,8 +1060,8 @@ class DemoAdapter implements Adapter {
       return rows.slice(
         Math.max(0, rows.length - offset - size),
         rows.length - offset,
-      );
-    return rows.slice(offset, offset + size);
+      ).map((message) => this.messageView(message, tenant));
+    return rows.slice(offset, offset + size).map((message) => this.messageView(message, tenant));
   }
   private memory(
     key: string | undefined,
@@ -1169,6 +1248,7 @@ class DemoAdapter implements Adapter {
     body: Record<string, any>,
     options: RequestOptions,
     visitorId?: string,
+    manualOnly = false,
   ) {
     const key = c.id + ":" + body.idempotency_key,
       existing = this.state.identities[key];
@@ -1177,11 +1257,14 @@ class DemoAdapter implements Adapter {
       agent_config_id: body.agent_config_id,
     });
     if (existing) {
-      if (existing.digest !== digest)
+      if (existing.digest !== digest || (manualOnly && existing.result.status !== "received"))
         fail(409, "idempotency_conflict", "同一请求标识不能用于不同输入。");
-      return existing.result;
+      return existing.result.citations || existing.result.assistant_message
+        ? this.callView(existing.result, c.tenant_id) : existing.result;
     }
     if (c.status === "closed") fail(409, "conversation_closed", "会话已结束。");
+    if (manualOnly && !["waiting", "human"].includes(c.support_state))
+      fail(409, "human_handling_required", "会话已切换为 AI 处理，请刷新后重试。");
     if (visitorId && ["waiting", "human"].includes(c.support_state)) {
       const message = {
         id: uuid(),
@@ -1221,6 +1304,7 @@ class DemoAdapter implements Adapter {
       model_call_id: callId,
       content: body.content,
       created_at: now(),
+      metadata: visitorId ? { visitor_session_id: visitorId } : {},
       citations: [],
     });
     let answer = /人工|客服接管/.test(body.content)
@@ -1231,8 +1315,13 @@ class DemoAdapter implements Adapter {
     const consent = (this.state.tables["user-memory-consents"] || []).find((v) => v.tenant_id === c.tenant_id && v.user_id === userId && v.enabled);
     const used = c.channel !== "public" && consent ? (this.state.tables["user-memories"] || []).filter((m) => m.tenant_id === c.tenant_id && m.user_id === userId && m.expires_at > now()) : [];
     if (used.length) answer += "（离线演示参考了你的个人记忆：" + used.map((m) => m.quote).join("；") + "）";
-    const allowedKnowledge = body.knowledge_base_ids || this.state.bindings[body.agent_config_id || agentId] || [];
-    const citations = (this.state.tables.documents || []).filter((doc) => doc.tenant_id === c.tenant_id && doc.status === "ready" && allowedKnowledge.includes(doc.knowledge_base_id)).flatMap((doc) => this.documentChunks(doc).filter((chunk) => chunk.generation === doc.generation && chunk.is_current && !chunk.is_deleted).map((chunk) => ({ chunk_id: chunk.id, document_id: doc.id, document_name: doc.filename, quote: chunk.content.slice(0, 600) }))).slice(0, 3);
+    const configId = body.agent_config_id || agentId;
+    const boundKnowledge = this.state.bindings[configId] || [];
+    const allowedKnowledge = (body.knowledge_base_ids || boundKnowledge).filter((id: string) => boundKnowledge.includes(id));
+    const citations = (this.state.tables.documents || []).filter((doc) => doc.tenant_id === c.tenant_id && doc.status === "ready" && allowedKnowledge.includes(doc.knowledge_base_id)).flatMap((doc) => {
+      const chunks = this.documentChunks(doc);
+      return doc.is_published ? chunks.filter((chunk) => chunk.generation === doc.generation && chunk.is_current && !chunk.is_deleted).map((chunk) => ({ chunk_id: chunk.id, document_id: doc.id, document_name: doc.filename, quote: chunk.content.slice(0, 600) })) : [];
+    }).filter((citation) => this.sourcesAvailable([citation], c.tenant_id, configId)).slice(0, 3);
     options.onEvent?.("stage", { phase: "retrieving" });
     options.onEvent?.("stage", { phase: "generating" });
     const message = {
@@ -1243,11 +1332,13 @@ class DemoAdapter implements Adapter {
         citations,
         tool_results: [],
         model_call_id: callId,
+        agent_config_id: configId,
         metadata: { source: "agent" },
       };
     rows.push(message);
     const result = {
       id: callId,
+      agent_config_id: configId,
       model_call_id: callId,
       call_id: callId,
       request_id: uuid(),

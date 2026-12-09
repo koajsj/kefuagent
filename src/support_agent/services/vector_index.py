@@ -13,8 +13,8 @@ from support_agent.models import (
     ChunkEmbedding,
     Document,
     DocumentChunk,
+    KnowledgeBase,
     KnowledgeIndex,
-    ModelCall,
 )
 from support_agent.services import background, model_runtime, workspace
 from support_agent.services.audit import record
@@ -134,7 +134,9 @@ def changed(db, tid, kid):
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if row and row.enabled and row.state != "RUNNING":
+    # A failed batch may have incurred an unknown paid call. Knowledge edits
+    # must not turn that failure into an implicit retry; an admin must queue it.
+    if row and row.enabled and row.state not in {"RUNNING", "FAILED"}:
         row.state = "QUEUED"
 
 
@@ -202,6 +204,39 @@ def ensure_dispatch(db, context, call, request, config, model):
     return row.lease_until
 
 
+def ensure_query_dispatch(db, context, config, model, snapshot):
+    if snapshot is None:
+        raise AppError(409, "index_provenance_unknown", "Query index provenance is unknown")
+    kid, index_id, version = snapshot
+    # The gateway already holds the Agent lock. Match index writers' base -> index order.
+    base = db.scalar(
+        select(KnowledgeBase.id)
+        .where(
+            KnowledgeBase.tenant_id == context.tenant_id,
+            KnowledgeBase.id == kid,
+            KnowledgeBase.status == "active",
+        )
+        .with_for_update(read=True)
+    )
+    if base is None or kid not in workspace.knowledge_ids(db, context, config.id):
+        raise AppError(409, "index_configuration_changed", "Query index is no longer authorized")
+    index = db.scalar(
+        select(KnowledgeIndex.id)
+        .where(
+            KnowledgeIndex.tenant_id == context.tenant_id,
+            KnowledgeIndex.knowledge_base_id == kid,
+            KnowledgeIndex.id == index_id,
+            KnowledgeIndex.version == version,
+            KnowledgeIndex.enabled.is_(True),
+            KnowledgeIndex.model == model,
+            KnowledgeIndex.endpoint == (config.base_url or "").rstrip("/"),
+        )
+        .with_for_update(read=True)
+    )
+    if index is None:
+        raise AppError(409, "index_configuration_changed", "Query index changed before dispatch")
+
+
 def process_one(db, tid, state):
     row = db.scalar(
         select(KnowledgeIndex)
@@ -219,12 +254,12 @@ def process_one(db, tid, state):
         .limit(1)
     )
     if not row:
-        return False
+        return background.BatchResult.IDLE
     if row.state == "RUNNING":
         row.state, row.error_category = "FAILED", "index_interrupted_unknown"
         row.lease_token, row.lease_until = None, None
         db.commit()
-        return True  # Explicit retry only; never blindly repeat a paid unknown call.
+        return background.BatchResult.FAILED  # Explicit retry only after a paid unknown call.
     token, version, iid = uuid4(), row.version, row.id
     row.state, row.lease_token, row.lease_until = (
         "RUNNING",
@@ -253,10 +288,12 @@ def process_one(db, tid, state):
             or row.lease_until <= datetime.now(UTC)
         ):
             raise AppError(409, "index_configuration_changed", "Index lease is no longer active")
-        if config.base_url.rstrip(
-            "/"
-        ) != row.endpoint or row.knowledge_base_id not in workspace.knowledge_ids(
-            db, context, config.id
+        if (
+            not config.enabled
+            or config.provider != "openai_compatible"
+            or not config.base_url
+            or config.base_url.rstrip("/") != row.endpoint
+            or row.knowledge_base_id not in workspace.knowledge_ids(db, context, config.id)
         ):
             raise AppError(409, "index_configuration_changed", "Index endpoint or grant changed")
         chunk = db.scalar(
@@ -275,9 +312,14 @@ def process_one(db, tid, state):
             .limit(1)
         )
         if chunk is None:
+            context = resume_context(db, context, request, admin=True)
+            if row.lease_until <= datetime.now(UTC):
+                raise AppError(
+                    409, "index_configuration_changed", "Index lease is no longer active"
+                )
             row.state, row.lease_until, row.lease_token = "READY", None, None
             db.commit()
-            return True
+            return background.BatchResult.PROCESSED
         cid, digest, content = (
             chunk.id,
             hashlib.sha256(chunk.content.encode()).hexdigest(),
@@ -289,9 +331,12 @@ def process_one(db, tid, state):
             raise AppError(409, "embedding_sensitive_content", "Remove credentials before indexing")
         embedding_model = row.model
         call = background.model_call(db, context, config.id, request, kind="embedding")
+        call.lease_expires_at = min(call.lease_expires_at, row.lease_until)
         call.result = call.result | {
             "embedding_index": {"id": str(iid), "version": version, "lease_token": str(token)}
         }
+        if row.lease_until <= datetime.now(UTC):
+            raise AppError(409, "index_configuration_changed", "Index lease is no longer active")
         call_id = call.id
         db.commit()
         result = model_runtime.complete(
@@ -310,8 +355,8 @@ def process_one(db, tid, state):
             timeout=120,
         )
         context = locked_staff_context(db, context, request, admin=True)
+        call = background.active_call(db, context, call_id)
         config = get_owned(db, AgentConfig, context, row.agent_config_id, lock=True)
-        call = get_owned(db, ModelCall, context, call_id)
         if (
             not config.enabled
             or config.version != call.config_version
@@ -360,7 +405,13 @@ def process_one(db, tid, state):
                 embedding.index_version,
                 embedding.model_call_id,
             ) = list(result.embedding), digest, version, call_id
-        background.finish(db, context, get_owned(db, ModelCall, context, call_id), request)
+        # Waiting for the embedding row can outlive either lease or the staff
+        # session, even though the index and call remain locked.
+        context = resume_context(db, context, request, admin=True)
+        now = datetime.now(UTC)
+        if row.lease_until <= now or call.lease_expires_at <= now:
+            raise AppError(409, "index_configuration_changed", "Index lease is no longer active")
+        background.finish(db, call, request)
         row.state, row.error_category, row.lease_until = "QUEUED", None, None
         row.lease_token = None
         record(
@@ -376,17 +427,18 @@ def process_one(db, tid, state):
     except Exception as exc:
         db.rollback()
         set_tenant(db, tid)
+        code = getattr(exc, "code", None) or getattr(exc, "category", None) or "index_failed"
+        if call_id:
+            background.fail_call(db, context, call_id, request, error=code)
         row = db.scalar(
             select(KnowledgeIndex)
             .where(KnowledgeIndex.tenant_id == tid, KnowledgeIndex.id == iid)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        code = getattr(exc, "code", None) or getattr(exc, "category", None) or "index_failed"
         if row.lease_token == token:
             row.state, row.error_category, row.lease_until = "FAILED", code, None
             row.lease_token = None
-        if call_id:
-            background.finish(db, context, db.get(ModelCall, call_id), request, error=code)
         record(
             db,
             request,
@@ -398,4 +450,5 @@ def process_one(db, tid, state):
             reason=code,
         )
         db.commit()
-    return True
+        return background.BatchResult.FAILED
+    return background.BatchResult.PROCESSED

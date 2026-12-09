@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from anyio import CancelScope
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
@@ -42,12 +44,14 @@ from support_agent.config import Settings
 from support_agent.db import build_database, check_database
 from support_agent.dependencies import Database
 from support_agent.errors import AppError
+from support_agent.http_delivery import StreamInterrupted
 from support_agent.providers import OpenAICompatibleProvider
 from support_agent.retrieval import PostgresFTSRetriever
 from support_agent.schemas import ErrorOut
 from support_agent.services.audit import record_failure
 from support_agent.storage import document_storage
 from support_agent.tool_runtime import ProcessToolRunner, default_registry
+from support_agent.web_assets import REACT_WEB, ReactAssetsError, validate_react_assets
 
 logger = logging.getLogger("support_agent")
 
@@ -59,6 +63,16 @@ def create_app(settings: Settings | None = None):
     if logger.level == logging.NOTSET:
         logger.setLevel(logging.INFO)
     settings = settings or Settings()
+    use_react = True
+    try:
+        validate_react_assets()
+    except ReactAssetsError as exc:
+        if settings.deployment_environment == "production":
+            raise RuntimeError(
+                f"{exc}. Install the formal React Web package before startup."
+            ) from None
+        logger.warning("React Web resources unavailable; using the development legacy interface")
+        use_react = False
     engine, sessions = build_database(settings)
 
     @asynccontextmanager
@@ -80,11 +94,26 @@ def create_app(settings: Settings | None = None):
         try:
             yield
         finally:
-            if app.state.stream_jobs:
-                await asyncio.gather(*list(app.state.stream_jobs), return_exceptions=True)
-            if app.state.ingress_jobs:
-                await asyncio.gather(*list(app.state.ingress_jobs), return_exceptions=True)
-            engine.dispose()
+            app.state.shutting_down = True
+            interrupted = None
+            with CancelScope(shield=True):
+                # Delivery can still start model work until all responses have stopped.
+                for jobs in (
+                    app.state.stream_deliveries,
+                    app.state.stream_jobs,
+                    app.state.ingress_jobs,
+                ):
+                    if jobs:
+                        drained = asyncio.gather(*jobs, return_exceptions=True)
+                        while not drained.done():
+                            try:
+                                await asyncio.shield(drained)
+                            except asyncio.CancelledError as exc:
+                                # A native cancellation must not abandon worker-owned I/O.
+                                interrupted = exc
+                engine.dispose()
+            if interrupted is not None:
+                raise interrupted
 
     app = FastAPI(
         title="KefuAgent 企业私有客服平台",
@@ -98,7 +127,9 @@ def create_app(settings: Settings | None = None):
     from support_agent.http_limits import IngressMiddleware
 
     app.state.ingress_jobs = set()
+    app.state.stream_deliveries = set()
     app.state.stream_jobs = set()
+    app.state.shutting_down = False
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessions = sessions
@@ -115,75 +146,107 @@ def create_app(settings: Settings | None = None):
     app.state.tool_registry = default_registry()
     app.state.tool_runner = ProcessToolRunner()
 
-    @app.middleware("http")
-    async def trace(request: Request, call_next):
-        started = time.monotonic()
-        request.state.request_id = getattr(request.state, "request_id", None) or uuid4()
-        upload_path = request.method == "POST" and re.fullmatch(
-            r"/api/v1/(?:knowledge-bases/[0-9a-fA-F-]{36}/documents|conversations/[0-9a-fA-F-]{36}/attachments|public/[0-9a-fA-F-]{36}/sessions/[0-9a-fA-F-]{36}/attachments)",
-            request.url.path,
-        )
-        limit = 5 * 1024 * 1024 + 65536 if upload_path else 131072
-        size = 0
-        parts = []
-        try:
-            # Bound the body phase as a whole, including clients sending tiny fragments forever.
-            async with asyncio.timeout(30):
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > limit:
-                        break
-                    parts.append(chunk)
-        except TimeoutError:
-            return await error_response(
-                request, 408, "request_body_timeout", "Request body timed out"
+    def trace(inner):
+        # Keep response I/O on the original ASGI send path. A middleware queue
+        # can accept protected bytes before the server is ready to send them.
+        async def handle(scope, receive, send):
+            if scope["type"] != "http":
+                return await inner(scope, receive, send)
+            started = time.monotonic()
+            request = Request(scope, receive)
+            request.state.request_id = getattr(request.state, "request_id", None) or uuid4()
+            upload_path = request.method == "POST" and re.fullmatch(
+                r"/api/v1/(?:knowledge-bases/[0-9a-fA-F-]{36}/documents|conversations/[0-9a-fA-F-]{36}/attachments|public/[0-9a-fA-F-]{36}/sessions/[0-9a-fA-F-]{36}/attachments)",
+                request.url.path,
             )
-        except ClientDisconnect:
-            return await error_response(
-                request, 400, "request_disconnected", "Request was disconnected"
-            )
-        if size > limit:
-            return await error_response(
-                request, 413, "request_too_large", "Request body exceeds the route size limit"
-            )
-        # Starlette's cached Request body is reused by call_next; no second read or logging.
-        request._body = b"".join(parts)
-        try:
-            response = await call_next(request)
-        except Exception:
-            # This boundary prevents ASGI server traceback logging of arbitrary exception values.
-            logger.error(
-                json.dumps(
-                    {"event": "unexpected_error", "request_id": str(request.state.request_id)}
+            limit = 5 * 1024 * 1024 + 65536 if upload_path else 131072
+            buffered = bytearray()
+            size = 0
+            try:
+                # Bound the entire request body phase, even for tiny fragments.
+                async with asyncio.timeout(30):
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > limit:
+                            break
+                        buffered.extend(chunk)
+            except TimeoutError:
+                response = await error_response(
+                    request, 408, "request_body_timeout", "Request body timed out"
                 )
-            )
-            response = await error_response(
-                request, 500, "internal_error", "Unexpected server error"
-            )
-        response.headers["X-Request-ID"] = str(request.state.request_id)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path == "/" or request.url.path.startswith(("/chat/", "/assets/")):
-            ancestors = getattr(request.state, "widget_ancestors", "'none'")
-            response.headers["Content-Security-Policy"] = (
-                f"default-src 'none'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors {ancestors}"
-            )
+                return await response(scope, receive, send)
+            except ClientDisconnect:
+                response = await error_response(
+                    request, 400, "request_disconnected", "Request was disconnected"
+                )
+                return await response(scope, receive, send)
+            if size > limit:
+                response = await error_response(
+                    request, 413, "request_too_large", "Request body exceeds the route size limit"
+                )
+                return await response(scope, receive, send)
 
-        route = request.scope.get("route")
-        logger.info(
-            json.dumps(
-                {
-                    "event": "http_request",
-                    "request_id": str(request.state.request_id),
-                    "method": request.method,
-                    "route": getattr(route, "path", "unmatched"),
-                    "status": response.status_code,
-                    "elapsed_ms": round((time.monotonic() - started) * 1000),
-                }
-            )
-        )
-        return response
+            body = bytes(buffered)
+            del buffered
+            response_started = False
+
+            async def replay_body():
+                nonlocal body
+                if body is not None:
+                    event = {"type": "http.request", "body": body, "more_body": False}
+                    body = None
+                    return event
+                return await receive()
+
+            async def traced_send(message):
+                nonlocal response_started
+                if message["type"] == "http.response.start":
+                    response_started = True
+                    headers = MutableHeaders(scope=message)
+                    headers["X-Request-ID"] = str(request.state.request_id)
+                    headers["Cache-Control"] = "no-store"
+                    headers["X-Content-Type-Options"] = "nosniff"
+                    headers["Referrer-Policy"] = "no-referrer"
+                    if request.url.path == "/" or request.url.path.startswith(
+                        ("/chat/", "/assets/")
+                    ):
+                        ancestors = getattr(request.state, "widget_ancestors", "'none'")
+                        headers["Content-Security-Policy"] = (
+                            f"default-src 'none'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors {ancestors}"
+                        )
+                    logger.info(
+                        json.dumps(
+                            {
+                                "event": "http_request",
+                                "request_id": str(request.state.request_id),
+                                "method": request.method,
+                                "route": getattr(scope.get("route"), "path", "unmatched"),
+                                "status": message["status"],
+                                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                            }
+                        )
+                    )
+                await send(message)
+
+            try:
+                await inner(scope, replay_body, traced_send)
+            except (ClientDisconnect, StreamInterrupted):
+                # Leave an interrupted response incomplete so the server closes it.
+                return
+            except Exception:
+                # Never log arbitrary exception values, including after headers were sent.
+                logger.error(
+                    json.dumps(
+                        {"event": "unexpected_error", "request_id": str(request.state.request_id)}
+                    )
+                )
+                if not response_started:
+                    response = await error_response(
+                        request, 500, "internal_error", "Unexpected server error"
+                    )
+                    await response(scope, replay_body, traced_send)
+
+        return handle
 
     async def error_response(request, status, code, message):
         if not getattr(request.state, "audit_handled", False) and (
@@ -240,7 +303,10 @@ def create_app(settings: Settings | None = None):
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
         return await error_response(
-            request, 503, "database_unavailable", "Database operation unavailable; retry later"
+            request,
+            503,
+            "database_unavailable",
+            "Database operation unavailable; check state before retrying",
         )
 
     @app.exception_handler(HTTPException)
@@ -300,17 +366,15 @@ def create_app(settings: Settings | None = None):
         router.include_router(module.router)
     app.include_router(router)
     web = Path(__file__).parent / "web"
-    react_web = Path(__file__).parent / "web-react"
-    use_react = (react_web / "index.html").is_file()
     app.mount(
         "/assets",
-        StaticFiles(directory=react_web / "assets" if use_react else web),
+        StaticFiles(directory=REACT_WEB / "assets" if use_react else web),
         name="web-assets",
     )
 
     @app.get("/", include_in_schema=False)
     def home():
-        return FileResponse((react_web if use_react else web) / "index.html")
+        return FileResponse((REACT_WEB if use_react else web) / "index.html")
 
     @app.get("/chat/{pid}", include_in_schema=False)
     def public_chat(pid: UUID, site: UUID, request: Request, db: Database):
@@ -328,12 +392,13 @@ def create_app(settings: Settings | None = None):
         )
         ensure_site(row, active=True)
         request.state.widget_ancestors = row.origin
-        return FileResponse(react_web / "index.html" if use_react else web / "public.html")
+        return FileResponse(REACT_WEB / "index.html" if use_react else web / "public.html")
 
     @app.get("/widget.js", include_in_schema=False)
     def widget():
         return FileResponse(web / "widget.js", media_type="text/javascript")
 
+    app.add_middleware(trace)
     app.add_middleware(
         IngressMiddleware, sessions=sessions, settings=settings, pending=app.state.ingress_jobs
     )

@@ -3,6 +3,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Computed,
@@ -464,15 +465,15 @@ class ModelCall(Record, Timestamped, Base):
     request_id: Mapped[UUID] = mapped_column(index=True)
     status: Mapped[str] = mapped_column(String(16), default="running")
     error_category: Mapped[str | None] = mapped_column(String(80))
-    input_tokens: Mapped[int | None] = mapped_column(Integer)
-    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
     elapsed_ms: Mapped[int | None] = mapped_column(Integer)
     attempts: Mapped[int | None] = mapped_column(Integer, default=0, server_default="0")
     lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict | None] = mapped_column(JSONB)
     steps: Mapped[list] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
     phase: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")
-    reserved_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    reserved_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
     @property
     def usage_complete(self):
@@ -1092,7 +1093,7 @@ class CostReservation(Record, Base):
     policy_version: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(3))
     reserved: Mapped[Decimal] = mapped_column(Numeric(24, 12))
-    charged: Mapped[Decimal] = mapped_column(Numeric(24, 12))
+    charged: Mapped[Decimal] = mapped_column(Numeric(25, 12))
     pricing: Mapped[dict] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(16), default="RESERVED")
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

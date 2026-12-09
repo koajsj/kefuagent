@@ -18,7 +18,12 @@ from support_agent.preflight import EXPECTED_REVISION, RLS_TABLES
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument(
+        "--skip-offline-sql",
+        action="store_true",
+        help="Check sources, revision graph and ORM without invoking Alembic SQL rendering",
+    )
+    args = parser.parse_args()
     for command in (
         [sys.executable, "-m", "ruff", "check", "."],
         [sys.executable, "-m", "ruff", "format", "--check", "."],
@@ -36,14 +41,16 @@ def main():
     revisions = list(graph.walk_revisions())
     if any(revision.is_branch_point or revision.is_merge_point for revision in revisions):
         raise SystemExit("Expected a single linear migration chain")
-    # Render SQL only: no database connection, mutation or automatic migration.
-    env = os.environ | {
-        "DATABASE_URL": "postgresql+psycopg://unused:unused@localhost/offline_schema",
-        "MIGRATION_DATABASE_URL": "postgresql+psycopg://unused:unused@localhost/offline_schema",
-    }
-    sql = subprocess.check_output(
-        [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"], env=env, text=True
-    )
+    sql = None
+    if not args.skip_offline_sql:
+        # Render SQL only: no database connection, mutation or automatic migration.
+        env = os.environ | {
+            "DATABASE_URL": "postgresql+psycopg://unused:unused@localhost/offline_schema",
+            "MIGRATION_DATABASE_URL": "postgresql+psycopg://unused:unused@localhost/offline_schema",
+        }
+        sql = subprocess.check_output(
+            [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"], env=env, text=True
+        )
     preparer = postgresql.dialect().identifier_preparer
     schema_index_names = set()
     for table in Base.metadata.sorted_tables:
@@ -71,20 +78,23 @@ def main():
             }
             if columns not in unique_keys:
                 raise SystemExit(f"Foreign key lacks a declared unique target: {foreign_key.name}")
-        if f"CREATE TABLE {preparer.quote(table.name)} (" not in sql:
-            raise SystemExit(f"Missing migration table: {table.name}")
-        for item in (*table.constraints, *table.indexes):
-            if item.name and preparer.quote(item.name) not in sql:
-                raise SystemExit(f"Missing migration constraint/index: {item.name}")
-    for table in RLS_TABLES:
-        for clause in ("ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY"):
-            if f"ALTER TABLE {table} {clause}" not in sql:
-                raise SystemExit(f"Missing RLS clause: {table}")
-        if f"CREATE POLICY tenant_isolation ON {table}" not in sql:
-            raise SystemExit(f"Missing tenant policy: {table}")
-    print(
-        f"Static checks passed: {count} Python files, {len(revisions)} migrations, RLS declarations"
-    )
+    print(f"Static checks passed: {count} Python files, {len(revisions)} revisions, ORM keys")
+    if sql is None:
+        print("Offline SQL and rendered RLS declarations: NOT_RUN")
+    else:
+        for table in Base.metadata.sorted_tables:
+            if f"CREATE TABLE {preparer.quote(table.name)} (" not in sql:
+                raise SystemExit(f"Missing migration table: {table.name}")
+            for item in (*table.constraints, *table.indexes):
+                if item.name and preparer.quote(item.name) not in sql:
+                    raise SystemExit(f"Missing migration constraint/index: {item.name}")
+        for table in RLS_TABLES:
+            for clause in ("ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY"):
+                if f"ALTER TABLE {table} {clause}" not in sql:
+                    raise SystemExit(f"Missing RLS clause: {table}")
+            if f"CREATE POLICY tenant_isolation ON {table}" not in sql:
+                raise SystemExit(f"Missing tenant policy: {table}")
+        print(f"Offline SQL declarations passed: {len(RLS_TABLES)} tenant RLS tables")
     print("Runtime behavior and live database schema: NEEDS_RUNTIME_VERIFICATION")
 
 

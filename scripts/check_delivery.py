@@ -12,6 +12,8 @@ from urllib.parse import unquote, urlsplit
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
 
+from support_agent.web_assets import ReactAssetsError, validate_react_assets
+
 
 class Shell(HTMLParser):
     def __init__(self):
@@ -82,29 +84,22 @@ async function check(entry) {
 
 
 def check_react_assets(assets):
-    if not (assets / "index.html").is_file():
-        raise SystemExit(
-            "Missing React build; run npm ci --prefix frontend && npm run build --prefix frontend"
-        )
-    shell = Shell()
-    shell.feed((assets / "index.html").read_text())
-    if shell.ids != ["root"]:
-        raise SystemExit("Invalid React root HTML")
-    for url in shell.assets:
-        relative = url.removeprefix("/")
-        if not relative.startswith("assets/") or not (assets / relative).is_file():
-            raise SystemExit("Missing React entry asset")
+    try:
+        validate_react_assets(assets)
+    except ReactAssetsError as exc:
+        raise SystemExit(str(exc)) from None
     for script in (assets / "assets").glob("*.js"):
         subprocess.run(["node", "--check", str(script)], check=True)
 
 
-def check_repository():
+def check_repository(*, compare_local_config=True):
     paths = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], text=True
     ).split("\0")
     # Compare locally configured secret values without printing them or requiring configuration.
     secrets = []
-    for key, value in dotenv_values(".env").items():
+    local_config = dotenv_values(".env") if compare_local_config else {}
+    for key, value in local_config.items():
         if not value:
             continue
         if key.endswith("DATABASE_URL"):
@@ -162,17 +157,24 @@ def check_repository():
                         raise SystemExit(f"Broken local Markdown link: {path}: {target}")
         checked += 1
     print(f"Publication scan passed: {checked} files, local links and known-secret patterns")
+    if not compare_local_config:
+        print("Local credential comparison: NOT_RUN")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wheel", type=Path, help="Inspect an existing wheel; never builds one")
+    parser.add_argument(
+        "--skip-local-config",
+        action="store_true",
+        help="Inspect publication files without opening the deployment .env file",
+    )
     args = parser.parse_args()
     assets = Path("src/support_agent/web")
     for path in sorted(assets.glob("*.js")):
         subprocess.run(["node", "--check", str(path)], check=True)
     check_assets(assets)
-    check_repository()
+    check_repository(compare_local_config=not args.skip_local_config)
     if args.wheel is None:
         print("Source assets passed; built React assets and wheel: NOT_RUN")
         return

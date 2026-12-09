@@ -6,11 +6,12 @@ import time
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from support_agent.dependencies import resume_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError, forbidden
 from support_agent.models import (
     AgentConfig,
     ChunkEmbedding,
+    Conversation,
     Document,
     DocumentChunk,
     KnowledgeIndex,
@@ -21,7 +22,7 @@ from support_agent.providers import ProviderFailure
 from support_agent.rag_schemas import EvidenceRanking, SearchHit
 from support_agent.retrieval import reference_is_safe
 from support_agent.schemas import RuntimeConfig
-from support_agent.services import background, knowledge_provenance, model_runtime, workspace
+from support_agent.services import background, model_runtime, workspace
 from support_agent.services.resources import get_owned
 from support_agent.vector_type import Vector
 
@@ -44,6 +45,22 @@ def run(
     deadline = min(start + 60, deadline) if deadline is not None else start + 60
     context = resume_context(db, context, request)
     call = get_owned(db, ModelCall, context, call_id)
+    diagnostic = call.kind == "search"
+    conversation_id = call.conversation_id if call.kind in {"agent", "draft"} else None
+
+    def delivery_call(current):
+        current = (
+            locked_staff_context(db, current, request, admin=diagnostic)
+            if diagnostic
+            or call.kind == "draft"
+            or (call.kind == "agent" and current.public_session_id is None)
+            else resume_context(db, current, request)
+        )
+        if conversation_id is not None:
+            # A rerank step can enter model_runtime with the read transaction still open.
+            get_owned(db, Conversation, current, conversation_id, read_lock=True)
+        return current, background.active_call(db, current, call_id)
+
     if not set(kids).issubset(workspace.knowledge_ids(db, context, call.agent_config_id)):
         raise forbidden()
     from support_agent.services.knowledge import active_base
@@ -124,6 +141,7 @@ def run(
                     messages=[],
                     embedding_input=query,
                     embedding_model=model,
+                    query_index=(kid, pid, version),
                     purpose="query_embedding",
                     prompt_id=None,
                     timeout=int(deadline - time.monotonic()),
@@ -233,8 +251,8 @@ def run(
             "count": len(vector),
             "profiles": vector_outcomes,
         }
-    context = resume_context(db, context, request)
-    config = get_owned(db, AgentConfig, context, call.agent_config_id, lock=True)
+    context, call = delivery_call(context)
+    config = get_owned(db, AgentConfig, context, call.agent_config_id, read_lock=True)
     if not config.enabled or config.version != call.config_version:
         raise AppError(
             409, "agent_configuration_changed", "Retrieval Agent changed before delivery"
@@ -267,7 +285,6 @@ def run(
         try:
             if deadline - time.monotonic() < 1:
                 raise ProviderFailure("retrieval_timeout", attempts=0)
-            call = get_owned(db, ModelCall, context, call_id)
             messages = [
                 {
                     "role": "system",
@@ -288,13 +305,13 @@ def run(
             ]
             if input_size(messages) > RuntimeConfig.model_validate(config.runtime).max_input_tokens:
                 raise ProviderFailure("rerank_input_budget_exceeded", attempts=0)
-            knowledge_provenance.bind(call, [hit.chunk_id for hit in fused])
             result = model_runtime.complete(
                 db,
                 context,
                 call_id,
                 request,
                 messages=messages,
+                knowledge_sources=[hit.chunk_id for hit in fused],
                 purpose="retrieval_rerank",
                 prompt_id="retrieval.rerank",
                 task="extraction",
@@ -314,8 +331,8 @@ def run(
                 "status": "FAILED",
                 "reason": exc.category if isinstance(exc, ProviderFailure) else "invalid_ranking",
             }
-    context = resume_context(db, context, request)
-    config = get_owned(db, AgentConfig, context, call.agent_config_id, lock=True)
+    context, call = delivery_call(context)
+    config = get_owned(db, AgentConfig, context, call.agent_config_id, read_lock=True)
     if not config.enabled or config.version != call.config_version:
         raise AppError(
             409, "agent_configuration_changed", "Retrieval Agent changed before delivery"
@@ -352,8 +369,10 @@ def run(
             )
     keyword = [h for h in keyword if h.chunk_id in final_ids]
     vector = [h for h in vector if h.chunk_id in final_ids]
+    if reranked and any(hit.chunk_id not in final_ids for hit in reranked):
+        reranked = []
+        stages["reranker"] = {"status": "FAILED", "reason": "evidence_changed"}
     fused = [h for h in fused if h.chunk_id in final_ids]
-    reranked = [h for h in reranked if h.chunk_id in final_ids]
     final = [
         h
         for h in (reranked or fused)
@@ -388,8 +407,6 @@ def run(
 
 
 def diagnose(db, context, kid, data, request):
-    from support_agent.dependencies import locked_staff_context
-
     context = locked_staff_context(db, context, request, admin=True)
     call = background.model_call(db, context, data.agent_config_id, request, kind="search")
     call_id = call.id
@@ -407,20 +424,20 @@ def diagnose(db, context, kid, data, request):
             section=data.section,
             rerank=data.rerank,
         )
-        context = locked_staff_context(db, context, request, admin=True)
+        # run holds current staff authorization and the call lock through delivery.
         call = get_owned(db, ModelCall, context, call_id)
-        background.finish(db, context, call, request)
+        background.finish(db, call, request)
         call.result = (call.result or {}) | {
             "retrieval": {"stages": result["stages"], "elapsed_ms": result["elapsed_ms"]}
         }
         return result
-    except Exception:
+    except Exception as exc:
         from support_agent.db import set_tenant
 
         db.rollback()
         set_tenant(db, context.tenant_id)
-        background.finish(
-            db, context, db.get(ModelCall, call_id), request, error="retrieval_failed"
+        background.fail_call(
+            db, context, call_id, request, error=getattr(exc, "code", None) or "retrieval_failed"
         )
         db.commit()
         raise

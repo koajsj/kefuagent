@@ -4,12 +4,12 @@ from uuid import UUID, uuid5
 
 from sqlalchemy import select
 
-from support_agent.dependencies import locked_staff_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError, forbidden, missing
 from support_agent.models import AgentConfig, Collaboration, Conversation, Message, ModelCall
 from support_agent.services import conversations, operations
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 
 KIND = "answer_feedback_v1"
 
@@ -46,7 +46,7 @@ def _answer(db, context, cid, call_id, request):
             Message.conversation_id == cid,
             Message.model_call_id == call_id,
             Message.role == "assistant",
-            (Message.source == "rag") | Message.message_metadata["final"].as_boolean().is_(True),
+            (Message.source == "rag") | Message.message_metadata.contains({"final": True}),
         )
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
@@ -54,7 +54,10 @@ def _answer(db, context, cid, call_id, request):
     if row is None:
         raise AppError(409, "answer_unavailable", "Only a persisted final answer can be reviewed")
     # Reuse transcript source/tool/memory delivery checks, not just citation presence.
-    visible = conversations.history(db, context, cid, 1, 0, request, at=row.id)[0]
+    rows, _ = conversations.history(db, context, cid, 1, 0, request, at=row.id)
+    if not rows:
+        raise AppError(409, "answer_unavailable", "Answer delivery permissions have changed")
+    visible = rows[0]
     metadata = visible.message_metadata if isinstance(visible, Message) else visible.metadata
     if metadata.get("redacted"):
         raise AppError(409, "answer_unavailable", "Answer delivery permissions have changed")
@@ -87,9 +90,14 @@ def _sources(db, context, cid, call_id, chunk_ids, request, original_citations):
         raise missing()
     from support_agent.services import workspace
 
-    get_owned(db, AgentConfig, context, call.agent_config_id, lock=True)
-    allowed = set(workspace.knowledge_ids(db, context, call.agent_config_id))
-    rows = request.app.state.retriever.current_chunks(db, context, chunk_ids, lock=True)
+    # History already holds shared source locks. Do not upgrade the Agent
+    # lock or wait on more evidence after taking locks in the previous batch.
+    with reject_source_contention():
+        get_owned(db, AgentConfig, context, call.agent_config_id, read_lock=True, nowait=True)
+        allowed = set(workspace.knowledge_ids(db, context, call.agent_config_id))
+        rows = request.app.state.retriever.current_chunks(
+            db, context, chunk_ids, lock=True, nowait=True
+        )
     if any(
         chunk_id not in rows
         or (chunk_id not in original_citations and not rows[chunk_id][0].is_current)
@@ -122,6 +130,7 @@ def listing(
     before=None,
     mine=False,
 ):
+    context = locked_staff_context(db, context, request)
     get_owned(db, Conversation, context, cid)
     query = select(Collaboration).where(
         Collaboration.tenant_id == context.tenant_id,
@@ -148,12 +157,14 @@ def listing(
         )
     # Review comments are internal collaboration notes. Return only server-stored
     # IDs, never resurrect the original answer or citation text after revocation.
-    return [
+    result = [
         _view(row)
         for row in db.scalars(
             query.order_by(Collaboration.created_at.desc(), Collaboration.id.desc()).limit(limit)
         )
     ]
+    resume_context(db, context, request)
+    return result
 
 
 def create(db, context, cid, data, request):

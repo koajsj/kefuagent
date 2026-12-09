@@ -73,7 +73,11 @@ HTML / React / Vue / WordPress 均在受信任的页面入口加载；不要在�
 
 iframe 与宿主用 `postMessage` 握手：平台只接受父窗口、请求 ID 和指定站点；宿主只接受本 iframe 和平台 origin。宿主向自己的签发接口 POST，返回断言后以精确平台 origin 发送；iframe 再交换 `/public/{pid}/bootstrap`，核对签名绑定的网站 origin 与实际消息 origin。给父窗口的启动请求使用 `*`，只包含公开 ID 和随机请求 ID，不含断言或凭证。
 
-平台同时验证网站、发布、部署实例、签名和时效，持久化唯一 nonce，再签发短期、签名且数据库绑定的 Bootstrap。`POST /public/{pid}/sessions` 接收 `{"bootstrap_token":"…"}`，在同一事务内消费一次，创建 1 小时签名 Visitor bearer。重放 nonce 或 Bootstrap 均失败；响应丢失时由网站后端发放新断言，不重新使用旧值。会话请求继续使用 `Authorization: Visitor …`，每次复查签名、网站/发布版本、有效期、撤权和会话归属。SSE/文件 I/O 后也重新验证；凭证不放在 URL、Referrer 或 DOM 属性。
+平台同时验证网站、发布、部署实例、签名和时效，持久化唯一 nonce，再签发短期、签名且数据库绑定的 Bootstrap。两次签发均核对当前发布、Agent 版本和站点。`POST /public/{pid}/sessions` 接收 `{"bootstrap_token":"…"}`，在同一事务内消费一次，提交前复核 Bootstrap 期限，并创建最长 1 小时、受站点验证期限约束的签名 Visitor bearer。签发行锁或租户限流锁争用时返回 `409 source_review_busy`，稍后从网站获取新断言重试。重放 nonce 或 Bootstrap 均失败，响应丢失时由网站后端发放新断言。会话请求继续使用 `Authorization: Visitor …`，每次复查签名、网站/发布版本、有效期、撤权和会话归属。SSE 和文件 I/O 后也重新验证。
+
+查询会话状态、读取或提交服务评价，以及结束会话时，NOWAIT 行锁冲突、序列化冲突或死锁会返回 `409 source_review_busy`，并回滚本次请求的评价、过期调用回收及会话状态变更。同一访客凭证仍有效时可稍后重新请求。评价在响应序列化后、事务提交前再次复核访客授权。结束会话在写入结束状态后、提交前校验访客凭证和网站信任的最早期限。若请求事务提交阶段失去数据库确认，API 返回 `503 transaction_outcome_unknown`。先核对评价或会话的当前状态，再决定是否重试。
+
+评价提交结果未知时，使用同一凭证 `GET /public/{pid}/sessions/{sid}/feedback` 核对当前保存的评价。结束请求未确认时，原凭证可调用 `GET /public/{pid}/sessions/{sid}/lifecycle`，返回 `{"status":"active"}` 或 `{"status":"ended"}`。接口复核签名、租户和会话绑定、当前发布与站点授权及有效期，读取结果仅说明当前状态。凭证过期、撤权或返回错误时仍按无法核对处理。常规消息、评价和工具接口继续拒绝已结束的访客凭证。
 
 浏览器会话和草稿按发布+站点隔离；不可用的浏览器存储仅使用当前页面内状态。iframe sandbox 仅开放 scripts/same-origin/forms/downloads，附件强制下载不内联执行。匿名准入仍受原有限流、会话次数和模型预算限制；网站签名不替代边缘防滥用。
 

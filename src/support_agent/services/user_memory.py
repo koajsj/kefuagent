@@ -6,12 +6,13 @@ from uuid import UUID
 
 from sqlalchemy import delete, or_, select, text, update
 
-from support_agent.dependencies import locked_staff_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError, forbidden, missing
 from support_agent.models import Conversation, Message, ModelCall, UserMemory, UserMemoryConsent
 from support_agent.search_text import query_groups
 from support_agent.services.audit import record
 from support_agent.services.memory import sensitive
+from support_agent.services.resources import reject_source_contention
 
 
 def require_user(db, context):
@@ -26,10 +27,12 @@ def owner(model, context):
     return (model.tenant_id == context.tenant_id, model.user_id == context.user_id)
 
 
-def consent(db, context, *, lock=False):
+def consent(db, context, *, lock=False, read_lock=False, nowait=False):
     stmt = select(UserMemoryConsent).where(*owner(UserMemoryConsent, context))
-    if lock:
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    if lock or read_lock:
+        stmt = stmt.with_for_update(read=read_lock, nowait=nowait).execution_options(
+            populate_existing=True
+        )
     return db.scalar(stmt)
 
 
@@ -49,7 +52,7 @@ def lock_owner(db, context):
     return row
 
 
-def source(db, context, message_id, *, lock=False):
+def source(db, context, message_id, *, lock=False, nowait=False):
     stmt = (
         select(Message)
         .join(
@@ -68,12 +71,12 @@ def source(db, context, message_id, *, lock=False):
         .execution_options(populate_existing=True)
     )
     if lock:
-        stmt = stmt.with_for_update(of=Message, read=True)
+        stmt = stmt.with_for_update(of=Message, read=True, nowait=nowait)
     return db.scalar(stmt)
 
 
-def valid_source(db, context, row, *, lock=False):
-    message = source(db, context, row.source_message_id, lock=lock)
+def valid_source(db, context, row, *, lock=False, nowait=False):
+    message = source(db, context, row.source_message_id, lock=lock, nowait=nowait)
     return bool(
         message
         and message.conversation_id == row.source_conversation_id
@@ -113,11 +116,20 @@ def set_consent(db, context, enabled, request):
     return {"enabled": row.enabled, "version": row.version}
 
 
-def listing(db, context):
+def listing(db, context, request):
+    context = locked_staff_context(db, context, request)
     require_user(db, context)
-    row = consent(db, context)
+    with reject_source_contention():
+        row = consent(db, context, read_lock=True, nowait=True)
     if not row or not row.enabled:
         return []
+    entries = _verified_entries(db, context)
+    resume_context(db, context, request)
+    now = datetime.now(UTC)
+    return [entry for entry in entries if entry.expires_at > now]
+
+
+def _verified_entries(db, context):
     # Validate all source messages in one tenant/user-scoped query. Consent and
     # quoted-source rules match source(); listing must not issue one query per memory.
     entries = db.execute(
@@ -260,7 +272,7 @@ def load_payload(db, context, *, query):
         return None, []
     ranked = []
     seen = set()
-    for entry in listing(db, context):
+    for entry in _verified_entries(db, context):
         key = (entry.source_message_id, entry.quote)
         score = sum(any(term in entry.quote.lower() for term in group) for group in groups)
         if score and key not in seen:
@@ -291,13 +303,19 @@ def load_payload(db, context, *, query):
     ]
 
 
-def ensure_delivery(db, context, call, lock=False):
+def _delivery_changed():
+    raise AppError(409, "user_memory_changed", "User memory changed during the call")
+
+
+def check_delivery_expiry(expires_at: datetime | None):
+    if expires_at is not None and expires_at <= datetime.now(UTC):
+        _delivery_changed()
+
+
+def ensure_delivery(db, context, call, lock=False, *, nowait=False) -> datetime | None:
     deps = (call.result or {}).get("user_memory_dependencies", [])
     if deps == []:
-        return
-
-    def changed():
-        raise AppError(409, "user_memory_changed", "User memory changed during the call")
+        return None
 
     if (
         context.public_session_id is not None
@@ -305,33 +323,40 @@ def ensure_delivery(db, context, call, lock=False):
         or call.tenant_id != context.tenant_id
         or call.created_by != context.user_id
     ):
-        changed()
+        _delivery_changed()
     require_user(db, context)
-    c = consent(db, context, lock=lock)
+    c = consent(db, context, read_lock=lock, nowait=nowait)
     if not c or not c.enabled or not isinstance(deps, list):
-        changed()
+        _delivery_changed()
     seen = set()
+    expirations = []
     for dep in deps:
         try:
             entry_id = UUID(dep["id"])
             version, consent_version = dep["version"], dep["consent_version"]
         except (KeyError, TypeError, ValueError, AttributeError):
-            changed()
+            _delivery_changed()
 
         if entry_id in seen or consent_version != c.version:
-            changed()
+            _delivery_changed()
         seen.add(entry_id)
         stmt = select(UserMemory).where(*owner(UserMemory, context), UserMemory.id == entry_id)
         if lock:
-            stmt = stmt.with_for_update(read=True).execution_options(populate_existing=True)
+            stmt = stmt.with_for_update(read=True, nowait=nowait).execution_options(
+                populate_existing=True
+            )
         entry = db.scalar(stmt)
         if (
             not entry
             or entry.version != version
             or entry.expires_at <= datetime.now(UTC)
-            or not valid_source(db, context, entry, lock=lock)
+            or not valid_source(db, context, entry, lock=lock, nowait=nowait)
         ):
-            changed()
+            _delivery_changed()
+        expirations.append(entry.expires_at)
+    expires_at = min(expirations, default=None)
+    check_delivery_expiry(expires_at)
+    return expires_at
 
 
 def dispatched_entries(db, context, call, messages):
@@ -389,7 +414,7 @@ def record_use(db, context, entries, used_at):
         )
 
 
-def usage(db, context, call_id):
+def usage(db, context, call_id, request):
     require_user(db, context)
     call = db.scalar(
         select(ModelCall).where(
@@ -401,7 +426,7 @@ def usage(db, context, call_id):
     )
     if call is None:
         raise missing()
-    entries = {row.id: row for row in listing(db, context)}
+    entries = {row.id: row for row in listing(db, context, request)}
     used = {}
     submitted_at = None
     for step in call.steps:

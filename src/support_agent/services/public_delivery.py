@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4, uuid5
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from support_agent.db import set_tenant
 from support_agent.dependencies import locked_staff_context
@@ -28,7 +28,7 @@ from support_agent.public_schemas import VisitorMessageReceipt
 from support_agent.security import token_digest
 from support_agent.services import agent_turns, conversations, tool_execution
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 from support_agent.services.tool_connectors import PUBLIC_DENIED_KEYS
 from support_agent.tool_protocol import AgentTurnInput, ExecutionContext
 
@@ -106,7 +106,7 @@ def revoke(db, context, pid, request):
     record(db, request, "publication.revoke", "publication", pid, tenant_id=context.tenant_id)
 
 
-def locate(db, pid, request):
+def locate(db, pid, request, *, nowait=False, lock_config=False):
     route = db.get(PublicRoute, pid)
     if route is None:
         raise missing()
@@ -115,22 +115,21 @@ def locate(db, pid, request):
     row = db.scalar(
         select(Publication)
         .where(Publication.id == pid, Publication.tenant_id == route.tenant_id)
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=nowait)
         .execution_options(populate_existing=True)
     )
     if not row or not row.enabled or row.revoked_at:
         raise missing()
-    config = db.get(AgentConfig, row.agent_config_id, populate_existing=True)
     owner = db.scalar(
         select(User)
         .where(User.id == row.created_by)
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=nowait)
         .execution_options(populate_existing=True)
     )
     tenant = db.scalar(
         select(Tenant)
         .where(Tenant.id == row.tenant_id)
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=nowait)
         .execution_options(populate_existing=True)
     )
     link = db.scalar(
@@ -141,8 +140,14 @@ def locate(db, pid, request):
             Membership.status == "active",
             Membership.role == "admin",
         )
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=nowait)
         .execution_options(populate_existing=True)
+    )
+    config = db.get(
+        AgentConfig,
+        row.agent_config_id,
+        populate_existing=True,
+        with_for_update={"read": True, "nowait": nowait} if lock_config else None,
     )
     if (
         not config
@@ -159,13 +164,17 @@ def locate(db, pid, request):
 
 
 def start(db, pid, request, *, bootstrap_token):
-    row, config, link = locate(db, pid, request)
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
-        {"key": "visitor-start:" + str(row.tenant_id)},
+    from support_agent.services.widget_identity import (
+        consume,
+        credential_scope,
+        lock_issuance,
+        signed_credential,
     )
-    # Recheck after waiting for another process; no raw IP or forwarded headers retained.
-    row, config, link = locate(db, pid, request)
+
+    with reject_source_contention():
+        row, _, _ = locate(db, pid, request, nowait=True)
+    lock_issuance(db, "visitor-start", row.tenant_id)
+    # No raw IP or forwarded headers are retained.
     now = datetime.now(UTC)
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     ip = request.client.host if request.client else "unknown"
@@ -199,9 +208,10 @@ def start(db, pid, request, *, bootstrap_token):
         raise AppError(
             429, "visitor_limit_exceeded", "Public session creation limit reached; retry later"
         )
-    from support_agent.services.widget_identity import consume
-
-    site = consume(db, row, bootstrap_token, request)
+    with reject_source_contention():
+        # Lock the published Agent after the rate gate, before consuming the grant.
+        row, _, _ = locate(db, pid, request, nowait=True, lock_config=True)
+        site, grant_expires_at = consume(db, row, bootstrap_token, request)
     conv = Conversation(
         tenant_id=row.tenant_id,
         created_by=row.created_by,
@@ -210,10 +220,8 @@ def start(db, pid, request, *, bootstrap_token):
     )
     db.add(conv)
     db.flush()
-    from support_agent.services.widget_identity import credential_scope, signed_credential
-
     visitor_id = uuid4()
-    expires_at = now + timedelta(hours=1)
+    expires_at = min(datetime.now(UTC) + timedelta(hours=1), site.verification_expires_at)
     token = signed_credential(
         request.app.state.settings,
         "visitor",
@@ -232,14 +240,26 @@ def start(db, pid, request, *, bootstrap_token):
         expires_at=expires_at,
     )
     db.add(visitor)
-    db.flush()
     request.state.visitor_session_id = visitor.id
     record(db, request, "visitor.start", "visitor_session", visitor.id, tenant_id=row.tenant_id)
+    db.flush()
+    if grant_expires_at <= datetime.now(UTC):
+        raise AppError(401, "widget_bootstrap_invalid", "Bootstrap expired during session creation")
+    check_visitor_expiry(expires_at)
     return {"id": visitor.id, "token": token, "expires_at": visitor.expires_at}
 
 
-def authenticate(db, pid, sid, request):
-    row, config, link = locate(db, pid, request)
+def check_visitor_expiry(expires_at):
+    if expires_at <= datetime.now(UTC):
+        raise AppError(401, "visitor_authentication_required", "Visitor session expired or invalid")
+
+
+def authenticate(db, pid, sid, request, *, nowait=False):
+    return _authenticate(db, pid, sid, request, nowait=nowait, allow_ended=False)
+
+
+def _authenticate(db, pid, sid, request, *, nowait, allow_ended):
+    row, _, link = locate(db, pid, request, nowait=nowait)
     authorization = request.headers.get("authorization", "")
     if not authorization.startswith("Visitor ") or not 20 <= len(authorization[8:]) <= 256:
         raise AppError(
@@ -258,14 +278,14 @@ def authenticate(db, pid, sid, request):
     )
     if (
         not visitor
-        or visitor.ended_at is not None
+        or (visitor.ended_at is not None and not allow_ended)
         or visitor.expires_at <= datetime.now(UTC)
         or visitor.publication_version != row.version
     ):
         raise AppError(401, "visitor_authentication_required", "Visitor session expired or invalid")
     from support_agent.services.widget_identity import authenticate_site
 
-    site = authenticate_site(db, visitor, request)
+    site = authenticate_site(db, visitor, request, nowait=nowait)
     from support_agent.services.widget_identity import credential_scope, verify_credential
 
     if not verify_credential(
@@ -281,9 +301,12 @@ def authenticate(db, pid, sid, request):
             "visitor_authentication_required",
             "Visitor credential signature is no longer valid",
         )
+    authorized_until = min(visitor.expires_at, site.verification_expires_at)
+    check_visitor_expiry(authorized_until)
     request.state.visitor_session_id = visitor.id
     request.state.visitor_digest = digest
     request.state.publication_id = pid
+    request.state.visitor_authorized_until = authorized_until
     # A delegated owner is retained for existing foreign keys, while audit actor remains anonymous.
     return ExecutionContext(
         tenant_id=row.tenant_id,
@@ -297,8 +320,28 @@ def authenticate(db, pid, sid, request):
     )
 
 
-def resume_visitor(db, context, request):
-    current = authenticate(db, request.state.publication_id, context.public_session_id, request)
+def lifecycle_review(db, pid, sid, request):
+    with reject_source_contention():
+        context = _authenticate(db, pid, sid, request, nowait=True, allow_ended=True)
+        get_owned(db, Conversation, context, context.conversation_id, read_lock=True, nowait=True)
+        visitor = get_owned(db, VisitorSession, context, sid, read_lock=True, nowait=True)
+        get_owned(db, AgentConfig, context, context.agent_config_id, read_lock=True, nowait=True)
+        current = _authenticate(db, pid, sid, request, nowait=True, allow_ended=True)
+        if (current.tenant_id, current.conversation_id, current.agent_config_id) != (
+            context.tenant_id,
+            context.conversation_id,
+            context.agent_config_id,
+        ):
+            raise AppError(403, "visitor_access_revoked", "Public delivery is no longer authorized")
+        yield {"status": "ended" if visitor.ended_at is not None else "active"}
+        _authenticate(db, pid, sid, request, nowait=True, allow_ended=True)
+
+
+def resume_visitor(db, context, request, *, nowait=False):
+    with reject_source_contention():
+        current = authenticate(
+            db, request.state.publication_id, context.public_session_id, request, nowait=nowait
+        )
     if (
         current.tenant_id != context.tenant_id
         or current.conversation_id != context.conversation_id
@@ -322,15 +365,15 @@ def public_tool_allowed(db, context, tool_id):
     )
 
 
-def turn(db, context, data, request):
-    conversation = get_owned(db, Conversation, context, context.conversation_id, lock=True)
-    context = resume_visitor(db, context, request)
-    visitor = get_owned(db, VisitorSession, context, context.public_session_id, refresh=True)
-    if visitor.ended_at:
-        raise AppError(409, "conversation_closed", "Start a new visitor session")
+def turn(db, context, data, request, *, call_id_only=False):
+    with reject_source_contention():
+        conversation = get_owned(
+            db, Conversation, context, context.conversation_id, lock=True, nowait=True
+        )
+        context = delivery_guard(db, context, request, nowait=True)
     # Share the conversation lock with handling changes and AI reservations. A durable,
     # session-scoped message ID prevents retries from becoming AI turns after a mode switch.
-    message_id = uuid5(visitor.id, "visitor-message:" + str(data.idempotency_key))
+    message_id = uuid5(context.public_session_id, "visitor-message:" + str(data.idempotency_key))
     message = db.scalar(
         select(Message).where(
             Message.tenant_id == context.tenant_id,
@@ -352,27 +395,32 @@ def turn(db, context, data, request):
             )
         )
         if previous_call is None:
-            return visitor_message(db, context, data, request, conversation=conversation)
+            return _append_visitor_message(db, context, conversation, data, request)
     return agent_turns.turn(
         db,
         context,
-        visitor.conversation_id,
+        conversation.id,
         AgentTurnInput(
             agent_config_id=context.agent_config_id,
             content=data.content,
             idempotency_key=data.idempotency_key,
         ),
         request,
+        call_id_only=call_id_only,
     )
 
 
-def visitor_message(db, context, data, request, *, conversation=None):
-    conversation = conversation or get_owned(
-        db, Conversation, context, context.conversation_id, lock=True
-    )
-    context = resume_visitor(db, context, request)
-    visitor = get_owned(db, VisitorSession, context, context.public_session_id, refresh=True)
-    message_id = uuid5(visitor.id, "visitor-message:" + str(data.idempotency_key))
+def visitor_message(db, context, data, request):
+    with reject_source_contention():
+        conversation = get_owned(
+            db, Conversation, context, context.conversation_id, lock=True, nowait=True
+        )
+        context = delivery_guard(db, context, request, nowait=True)
+    return _append_visitor_message(db, context, conversation, data, request)
+
+
+def _append_visitor_message(db, context, conversation, data, request):
+    message_id = uuid5(context.public_session_id, "visitor-message:" + str(data.idempotency_key))
     message = db.scalar(select(Message).where(Message.id == message_id))
     if message:
         receipt = message_receipt(db, context, message.id, request)
@@ -417,7 +465,7 @@ def visitor_message(db, context, data, request, *, conversation=None):
         source="manual",
         content=data.content,
         created_at=func.clock_timestamp(),
-        message_metadata={"visitor_session_id": str(visitor.id)},
+        message_metadata={"visitor_session_id": str(context.public_session_id)},
     )
     db.add(message)
     conversation.updated_at = datetime.now(UTC)
@@ -435,38 +483,29 @@ def message_receipt(db, context, message_id, request):
         or message.message_metadata.get("visitor_session_id") != str(context.public_session_id)
     ):
         raise missing()
-    return VisitorMessageReceipt(
+    receipt = VisitorMessageReceipt(
         conversation_id=message.conversation_id,
         message_id=message.id,
         request_id=request.state.request_id,
     )
+    with reject_source_contention():
+        resume_visitor(db, context, request, nowait=True)
+    return receipt
 
 
-def delivery_guard(db, context, request):
+def delivery_guard(db, context, request, *, nowait=False):
     # Owner/tenant/member locks are acquired by authenticate before conversation/config.
     # Never carry these locks across provider/tool I/O: all callers commit before transport.
-    get_owned(db, Conversation, context, context.conversation_id, lock=True)
-    db.scalar(
-        select(VisitorSession)
-        .where(
-            VisitorSession.id == context.public_session_id,
-            VisitorSession.tenant_id == context.tenant_id,
-        )
-        .with_for_update(read=True)
-    )
-    db.scalar(
-        select(AgentConfig)
-        .where(
-            AgentConfig.id == context.agent_config_id, AgentConfig.tenant_id == context.tenant_id
-        )
-        .with_for_update(read=True)
-    )
-    return resume_visitor(db, context, request)
+    get_owned(db, Conversation, context, context.conversation_id, read_lock=True, nowait=nowait)
+    get_owned(db, VisitorSession, context, context.public_session_id, read_lock=True, nowait=nowait)
+    get_owned(db, AgentConfig, context, context.agent_config_id, read_lock=True, nowait=nowait)
+    return resume_visitor(db, context, request, nowait=nowait)
 
 
-def history(db, context, request, limit, offset, *, after=None, before=None):
-    context = delivery_guard(db, context, request)
-    rows = conversations.history(
+def history(db, context, request, limit, offset, *, after=None, before=None, message_ids=None):
+    with reject_source_contention():
+        context = delivery_guard(db, context, request, nowait=True)
+    rows, _ = conversations.history(
         db,
         context,
         context.conversation_id,
@@ -476,6 +515,7 @@ def history(db, context, request, limit, offset, *, after=None, before=None):
         True,
         after=after,
         before=before,
+        message_ids=message_ids,
     )
     call_ids = {
         row.model_call_id
@@ -524,28 +564,35 @@ def history(db, context, request, limit, offset, *, after=None, before=None):
             and not metadata.get("redacted")
         ):
             continue
+        content = row.content
         tools = []
         if row.role == "assistant" and row.model_call_id and not metadata.get("redacted"):
             call = calls.get(row.model_call_id)
-            if call is None:
-                raise missing()
-            executions = executions_by_call.get(call.id, [])
-            tool_execution.ensure_delivery(db, context, call, executions, request)
-            tools = [
-                {
-                    "name": e.tool_name,
-                    "status": e.status,
-                    "data": e.result,
-                    "error_category": e.error_category,
-                }
-                for e in executions
-            ]
+            with reject_source_contention():
+                try:
+                    if call is None:
+                        raise missing()
+                    executions = executions_by_call.get(call.id, [])
+                    tool_execution.ensure_delivery(
+                        db, context, call, executions, request, nowait=True
+                    )
+                    tools = [
+                        {
+                            "name": e.tool_name,
+                            "status": e.status,
+                            "data": e.result,
+                            "error_category": e.error_category,
+                        }
+                        for e in executions
+                    ]
+                except AppError:
+                    content, metadata = "[知识或工具结果交付权限已失效]", {}
         result.append(
             {
                 "id": row.id,
                 "role": row.role,
                 "source": row.source,
-                "content": row.content,
+                "content": content,
                 "created_at": row.created_at,
                 "citations": metadata.get("citations", []),
                 "tool_results": tools,
@@ -593,14 +640,22 @@ def describe(db, context, row):
 
 
 def end(db, context, request):
-    conv = get_owned(db, Conversation, context, context.conversation_id, lock=True)
     from support_agent.services.chat import expire_active_calls
 
-    expire_active_calls(db, context, conv.id, request)
-    visitor = get_owned(db, VisitorSession, context, context.public_session_id, lock=True)
-    visitor.ended_at = datetime.now(UTC)
-    conv.status = "closed"
-    conv.support_state = "resolved"
-    conv.resolved_at = datetime.now(UTC)
-    conv.version += 1
-    record(db, request, "visitor.end", "visitor_session", visitor.id, tenant_id=context.tenant_id)
+    with reject_source_contention():
+        conv = get_owned(db, Conversation, context, context.conversation_id, lock=True, nowait=True)
+        visitor = get_owned(
+            db, VisitorSession, context, context.public_session_id, lock=True, nowait=True
+        )
+        context = delivery_guard(db, context, request, nowait=True)
+        expire_active_calls(db, context, conv.id, request, nowait=True)
+        visitor.ended_at = datetime.now(UTC)
+        conv.status = "closed"
+        conv.support_state = "resolved"
+        conv.resolved_at = datetime.now(UTC)
+        conv.version += 1
+        record(
+            db, request, "visitor.end", "visitor_session", visitor.id, tenant_id=context.tenant_id
+        )
+        db.flush()
+        check_visitor_expiry(request.state.visitor_authorized_until)

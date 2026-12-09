@@ -2,11 +2,13 @@
 
 from collections import defaultdict
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal, localcontext
 
 from pydantic import Field, field_validator
 
 from support_agent.schemas import Input
+
+LEDGER_UNIT = Decimal("0.000000000001")
 
 
 class ModelPrice(Input):
@@ -48,18 +50,36 @@ class ModelPrice(Input):
 
 
 def snapshot(settings, provider, model, endpoint, started_at):
-    candidates = [
+    rates = [
         price
         for price in settings.model_prices
         if price.provider == provider
         and price.model == model
         and price.endpoint == endpoint.rstrip("/")
-        and price.effective_at <= started_at
     ]
+    candidates = [price for price in rates if price.effective_at <= started_at]
     if not candidates:
         return None
     price = max(candidates, key=lambda p: p.effective_at)
+    # A scheduled replacement invalidates a reservation still waiting to dispatch.
+    cutoff = min(
+        (rate.effective_at for rate in rates if rate.effective_at > started_at),
+        default=None,
+    )
+    if cutoff and price.valid_until and cutoff < price.valid_until:
+        price = price.model_copy(update={"valid_until": cutoff})
     return price.model_dump(mode="json", exclude={"endpoint"})
+
+
+def token_amount(price, inputs, outputs, *, ledger=False):
+    # Keep the full precision of two token counts times catalog rates until rounding.
+    with localcontext() as ctx:
+        ctx.prec = 40
+        amount = (
+            Decimal(inputs) * Decimal(price["input_per_million"])
+            + Decimal(outputs) * Decimal(price["output_per_million"])
+        ) / 1000000
+        return amount.quantize(LEDGER_UNIT, rounding=ROUND_CEILING) if ledger else amount
 
 
 def estimate(steps):
@@ -87,10 +107,7 @@ def estimate(steps):
         elif step.get("usage_complete") and (price := step.get("pricing")) is not None:
             inputs, outputs = step.get("input_tokens"), step.get("output_tokens")
             if inputs is not None and outputs is not None:
-                amount = (
-                    Decimal(inputs) * Decimal(price["input_per_million"])
-                    + Decimal(outputs) * Decimal(price["output_per_million"])
-                ) / Decimal(1000000)
+                amount = token_amount(price, inputs, outputs)
                 row.update(
                     amount=str(amount),
                     currency=price["currency"],

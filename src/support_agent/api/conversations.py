@@ -5,7 +5,13 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from support_agent.dependencies import Database, TenantContext, locked_staff_context
+from support_agent.dependencies import (
+    Database,
+    StaffReadContext,
+    TenantContext,
+    locked_staff_context,
+    resume_context,
+)
 from support_agent.feedback_schemas import (
     AnswerFeedbackCreate,
     AnswerFeedbackOut,
@@ -31,7 +37,7 @@ from support_agent.schemas import (
     MessageCreate,
     MessageOut,
 )
-from support_agent.services import chat, conversations, operations
+from support_agent.services import chat, conversations, operations, user_memory
 from support_agent.services.resources import get_owned
 from support_agent.tool_protocol import AgentTurnInput, AgentTurnOut
 from support_agent.trace_schemas import TraceOut
@@ -45,7 +51,10 @@ def trace(
 ):
     from support_agent.services.traces import get_trace
 
-    return get_trace(db, context, conversation_id, call_id, request)
+    context = locked_staff_context(db, context, request)
+    result = get_trace(db, context, conversation_id, call_id, request)
+    resume_context(db, context, request)
+    return result
 
 
 @router.get("/{conversation_id}/answer-feedback", response_model=list[AnswerFeedbackOut])
@@ -110,13 +119,13 @@ def change_answer_review(
 def run(
     conversation_id: UUID, call_id: UUID, request: Request, db: Database, context: TenantContext
 ):
-    from support_agent.errors import missing
+    from support_agent.services.traces import authorized_call
 
-    get_owned(db, Conversation, context, conversation_id)
-    row = get_owned(db, ModelCall, context, call_id)
-    if row.conversation_id != conversation_id:
-        raise missing()
-    return chat.reconcile_expired(db, context, [row], request)[0]
+    context = locked_staff_context(db, context, request)
+    row = authorized_call(db, context, conversation_id, call_id)
+    result = chat.reconcile_expired(db, context, [row], request)[0]
+    resume_context(db, context, request)
+    return result
 
 
 @router.post("", response_model=ConversationOut, status_code=201)
@@ -129,7 +138,7 @@ def create(data: ConversationCreate, request: Request, db: Database, context: Te
 @router.get("", response_model=list[ConversationOut])
 def list_conversations(
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0, le=10000),
     q: str = Query("", max_length=100),
@@ -156,7 +165,7 @@ def list_conversations(
 
 
 @router.get("/{conversation_id}", response_model=ConversationOut)
-def detail(conversation_id: UUID, db: Database, context: TenantContext):
+def detail(conversation_id: UUID, db: Database, context: StaffReadContext):
     return operations.describe_conversations(
         db, context, [get_owned(db, Conversation, context, conversation_id)]
     )[0]
@@ -197,10 +206,25 @@ def history(
     newest: bool = False,
     after: UUID | None = None,
     before: UUID | None = None,
+    message_ids: list[UUID] | None = Query(None, alias="id", min_length=1, max_length=100),
 ):
-    return conversations.history(
-        db, context, conversation_id, limit, offset, request, newest, after=after, before=before
+    context = locked_staff_context(db, context, request)
+    rows, memory_expires_at = conversations.history(
+        db,
+        context,
+        conversation_id,
+        limit,
+        offset,
+        request,
+        newest,
+        after=after,
+        before=before,
+        message_ids=message_ids,
     )
+    # Account and tenant gates serialize revocation, but sessions can expire during a batch.
+    resume_context(db, context, request)
+    user_memory.check_delivery_expiry(memory_expires_at)
+    return rows
 
 
 @router.post("/{conversation_id}/read", response_model=ReadCursorOut)
@@ -219,11 +243,16 @@ def mark_read(
 def source_message(
     conversation_id: UUID, message_id: UUID, request: Request, db: Database, context: TenantContext
 ):
-    rows = conversations.history(db, context, conversation_id, 1, 0, request, at=message_id)
+    context = locked_staff_context(db, context, request)
+    rows, memory_expires_at = conversations.history(
+        db, context, conversation_id, 1, 0, request, at=message_id
+    )
     if not rows:
         from support_agent.errors import missing
 
         raise missing()
+    resume_context(db, context, request)
+    user_memory.check_delivery_expiry(memory_expires_at)
     return rows[0]
 
 
@@ -256,17 +285,21 @@ def conversation_calls(
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
+    context = locked_staff_context(db, context, request)
     get_owned(db, Conversation, context, conversation_id)
-    rows = db.scalars(
-        select(ModelCall)
-        .where(
-            ModelCall.tenant_id == context.tenant_id, ModelCall.conversation_id == conversation_id
+    query = select(ModelCall).where(
+        ModelCall.tenant_id == context.tenant_id, ModelCall.conversation_id == conversation_id
+    )
+    if context.role != "admin":
+        query = query.where(
+            ModelCall.created_by == context.user_id, ModelCall.visitor_session_id.is_(None)
         )
-        .order_by(ModelCall.created_at.desc(), ModelCall.id.desc())
-        .limit(limit)
-        .offset(offset)
+    rows = db.scalars(
+        query.order_by(ModelCall.created_at.desc(), ModelCall.id.desc()).limit(limit).offset(offset)
     ).all()
-    return chat.reconcile_expired(db, context, rows, request)
+    result = chat.reconcile_expired(db, context, rows, request)
+    resume_context(db, context, request)
+    return result
 
 
 @router.post("/{conversation_id}/handling", response_model=ConversationOut)
@@ -322,7 +355,7 @@ def update_operations(
 def collaboration(
     conversation_id: UUID,
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0, le=10000),
     before: UUID | None = None,
@@ -338,16 +371,18 @@ def note(
 
 
 @router.get("/{conversation_id}/summary", response_model=SummaryOut | None)
-def summary(conversation_id: UUID, db: Database, context: TenantContext):
+def summary(conversation_id: UUID, request: Request, db: Database, context: TenantContext):
     import json
 
     from support_agent.services.memory import latest, safe_previous
 
+    context = locked_staff_context(db, context, request)
     get_owned(db, Conversation, context, conversation_id)
     row = latest(db, context, conversation_id)
+    items, _ = safe_previous(db, context, conversation_id, row)
+    resume_context(db, context, request)
     if row is None:
         return None
-    items, _ = safe_previous(db, context, conversation_id, row)
     return SummaryOut.model_validate(row).model_copy(
         update={"content": json.dumps(items, ensure_ascii=False)}
     )

@@ -58,9 +58,13 @@ class KnowledgeDeletionPreview(Output):
     effects: dict[str, list[str]]
 
 
-class DocumentPublication(Input):
-    expected_generation: int = Field(ge=1)
+class DocumentVersion(Input):
+    expected_generation: int = Field(ge=0)
     expected_updated_at: datetime
+
+
+class DocumentPublication(DocumentVersion):
+    expected_generation: int = Field(ge=1)
     published: bool
 
 

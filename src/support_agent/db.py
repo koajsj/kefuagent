@@ -1,9 +1,26 @@
+from contextlib import contextmanager
+
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from support_agent.config import Settings
+from support_agent.errors import AppError
 
-EXPECTED_REVISION = "0020_conversation_idempotency"
+EXPECTED_REVISION = "0021_accounting_precision"
+
+
+@contextmanager
+def reject_source_contention():
+    """Fail the transaction on a busy source or a conflicting snapshot lock."""
+    try:
+        yield
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) in {"55P03", "40001", "40P01"}:
+            raise AppError(
+                409, "source_review_busy", "Sources are being updated; retry the review"
+            ) from None
+        raise
 
 
 def build_database(settings: Settings):
@@ -26,7 +43,6 @@ def build_database(settings: Settings):
 def private_tenant(db: Session, tenant_id=None, *, allow_empty=False):
     from sqlalchemy import select
 
-    from support_agent.errors import AppError
     from support_agent.models import Tenant
 
     ids = list(db.scalars(select(Tenant.id).order_by(Tenant.id).limit(2)))

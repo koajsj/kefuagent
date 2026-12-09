@@ -8,6 +8,7 @@ from support_agent.dependencies import locked_staff_context
 from support_agent.errors import AppError
 from support_agent.ingestion import MIMES, process_document, validate_upload
 from support_agent.models import Document, DocumentChunk, KnowledgeBase
+from support_agent.rag_schemas import DocumentVersion
 from support_agent.retention import KNOWLEDGE_REFERENCE_DEPENDENCIES
 from support_agent.services.audit import record
 from support_agent.services.resources import get_owned
@@ -89,11 +90,20 @@ def upload(db, context, kid, filename, content, request):
     return process(db, context, document_id, request, content=content), created
 
 
-def process(db, context, document_id, request, *, content=None):
+def process(
+    db, context, document_id, request, *, content=None, expected: DocumentVersion | None = None
+):
     context = locked_staff_context(db, context, request, admin=True)
     initial = get_owned(db, Document, context, document_id)
     active_base(db, context, initial.knowledge_base_id, lock=True)
     doc = get_owned(db, Document, context, document_id, lock=True)
+    if expected is not None and (
+        doc.generation != expected.expected_generation
+        or doc.updated_at != expected.expected_updated_at
+    ):
+        raise AppError(
+            409, "document_changed", "Document version changed; refresh before processing"
+        )
     now = datetime.now(UTC)
     if doc.status == "deleting":
         raise AppError(409, "document_deleting", "Document deletion is pending")
@@ -137,7 +147,12 @@ def process(db, context, document_id, request, *, content=None):
     current = get_owned(db, Document, context, document_id)
     active_base(db, context, current.knowledge_base_id, lock=True)
     doc = get_owned(db, Document, context, document_id, lock=True)
-    if doc.status != "processing" or doc.processing_token != token:
+    if (
+        doc.status != "processing"
+        or doc.processing_token != token
+        or doc.lease_expires_at is None
+        or doc.lease_expires_at <= datetime.now(UTC)
+    ):
         raise AppError(409, "document_changed", "Document processing state changed")
     if error:
         doc.status = "failed"

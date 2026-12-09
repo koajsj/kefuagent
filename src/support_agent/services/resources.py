@@ -2,10 +2,13 @@
 
 from sqlalchemy import select
 
+from support_agent.db import reject_source_contention as reject_source_contention
 from support_agent.errors import missing
 
 
-def get_owned(db, model, context, resource_id, *, lock=False, refresh=False):
+def get_owned(
+    db, model, context, resource_id, *, lock=False, read_lock=False, refresh=False, nowait=False
+):
     query = select(model).where(model.id == resource_id, model.tenant_id == context.tenant_id)
     if context.public_session_id is not None:
         if model.__tablename__ == "conversations":
@@ -16,9 +19,9 @@ def get_owned(db, model, context, resource_id, *, lock=False, refresh=False):
             query = query.where(model.id == context.agent_config_id)
         elif model.__tablename__ == "visitor_sessions":
             query = query.where(model.id == context.public_session_id)
-    if lock:
-        query = query.with_for_update()
-    if lock or refresh:
+    if lock or read_lock:
+        query = query.with_for_update(read=read_lock, nowait=nowait)
+    if lock or read_lock or refresh:
         query = query.execution_options(populate_existing=True)
     resource = db.scalar(query)
     if resource is None:

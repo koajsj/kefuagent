@@ -242,7 +242,9 @@ class PostgresFTSRetriever:
             if rank <= limit
         ]
 
-    def current_chunks(self, db, context, chunk_ids, *, lock=False, current_only=False):
+    def current_chunks(
+        self, db, context, chunk_ids, *, lock=False, current_only=False, nowait=False
+    ):
         if lock:
             # Lock before evaluating lineage, using deletion's KB -> document order.
             bases = (
@@ -258,7 +260,7 @@ class PostgresFTSRetriever:
                 select(KnowledgeBase)
                 .where(KnowledgeBase.tenant_id == context.tenant_id, KnowledgeBase.id.in_(bases))
                 .order_by(KnowledgeBase.id)
-                .with_for_update(read=True)
+                .with_for_update(read=True, nowait=nowait)
             ).all()
             db.scalars(
                 select(Document)
@@ -272,7 +274,7 @@ class PostgresFTSRetriever:
                     ),
                 )
                 .order_by(Document.id)
-                .with_for_update(read=True)
+                .with_for_update(read=True, nowait=nowait)
                 .execution_options(populate_existing=True)
             ).all()
         current = aliased(DocumentChunk)

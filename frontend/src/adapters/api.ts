@@ -72,6 +72,10 @@ class ApiAdapter implements Adapter {
         const result = await readEvents(response, (event, value) => {
           assertCurrent();
           options.onEvent!(event, value);
+        }).catch((error) => {
+          assertCurrent();
+          if (!publicPath && error.status === 401) this.unauthorized();
+          throw error;
         });
         assertCurrent();
         return result as T;
@@ -103,7 +107,9 @@ class ApiAdapter implements Adapter {
       assertCurrent();
       if (error instanceof TypeError)
         throw new Error(
-          "网络连接中断，结果可能未知。请检查记录并保留原请求标识。",
+          options.responseType === "blob"
+            ? "文件传输未完成。请重新下载。"
+            : "网络连接中断，结果可能未知。请检查记录并保留原请求标识。",
         );
       throw error;
     } finally {

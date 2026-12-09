@@ -179,6 +179,9 @@ function Workspace() {
           (item.path === "onboarding" && session.user.is_platform_admin)
         : !!session.role,
   );
+  const groups = [...new Set(allowed.map((item) => item.group))].filter(
+    (group) => group !== "兼容入口",
+  );
   const current = navigation.find((i) => "/" + i.path === location.pathname);
   const value = { ...session, api: adapter, notify, refreshSession };
   return (
@@ -218,7 +221,7 @@ function Workspace() {
               )}
             </Button>
           </div>
-          {["工作空间", "构建与接入", "管理"].map((group) => (
+          {groups.map((group) => (
             <nav key={group} className="nav-section" aria-label={group}>
               {!collapsed && <h2>{group}</h2>}
               {allowed

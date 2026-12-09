@@ -53,6 +53,10 @@ class VisitorOut(Output):
     expires_at: datetime
 
 
+class VisitorLifecycle(Output):
+    status: Literal["active", "ended"]
+
+
 class VisitorTurn(Input):
     content: str = Field(min_length=1, max_length=2000)
     idempotency_key: UUID

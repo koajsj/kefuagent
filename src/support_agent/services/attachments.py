@@ -11,20 +11,23 @@ from support_agent.ingestion import validate_upload
 from support_agent.models import Conversation, ConversationAttachment
 from support_agent.services import operations
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 
 
-def conversation(db, context, cid, *, lock=False):
+def conversation(db, context, cid, *, lock=False, read_lock=False):
     if context.public_session_id is not None and cid != context.conversation_id:
         raise missing()
-    return get_owned(db, Conversation, context, cid, lock=lock)
+    return get_owned(db, Conversation, context, cid, lock=lock, read_lock=read_lock)
 
 
 def listing(db, context, cid, limit, offset, request):
     if context.public_session_id is not None:
         from support_agent.services.public_delivery import delivery_guard
 
-        context = delivery_guard(db, context, request)
+        with reject_source_contention():
+            context = delivery_guard(db, context, request, nowait=True)
+    else:
+        context = locked_staff_context(db, context, request)
     conversation(db, context, cid)
     query = select(ConversationAttachment).where(
         ConversationAttachment.tenant_id == context.tenant_id,
@@ -37,11 +40,13 @@ def listing(db, context, cid, limit, offset, request):
                 ConversationAttachment.visitor_session_id == context.public_session_id,
             )
         )
-    return db.scalars(
+    rows = db.scalars(
         query.order_by(ConversationAttachment.created_at, ConversationAttachment.id)
         .limit(limit)
         .offset(offset)
     ).all()
+    resume_context(db, context, request)
+    return rows
 
 
 def upload(db, context, cid, key, filename, content, public, request):
@@ -51,14 +56,17 @@ def upload(db, context, cid, key, filename, content, public, request):
         if context.public_session_id
         else locked_staff_context(db, context, request)
     )
+    # Both upload phases write. Take the conversation write lock before the
+    # delivery guard asks for a shared lock on the same row.
+    conv = conversation(db, context, cid, lock=True)
     if context.public_session_id is not None:
         from support_agent.services.public_delivery import delivery_guard
 
         context = delivery_guard(db, context, request)
-    conv = conversation(db, context, cid, lock=True)
     if conv.status != "open":
         raise AppError(409, "conversation_closed", "Closed conversations cannot receive files")
     if context.public_session_id is None:
+        context = resume_context(db, context, request)
         operations.controlled(db, context, conv)
     else:
         public = True
@@ -126,11 +134,11 @@ def upload(db, context, cid, key, filename, content, public, request):
         if context.public_session_id
         else locked_staff_context(db, context, request)
     )
+    conv = conversation(db, context, cid, lock=True)
     if context.public_session_id is not None:
         from support_agent.services.public_delivery import delivery_guard
 
         context = delivery_guard(db, context, request)
-    conv = conversation(db, context, cid, lock=True)
     if conv.status != "open":
         raise AppError(
             409,
@@ -138,6 +146,7 @@ def upload(db, context, cid, key, filename, content, public, request):
             "Conversation closed during upload; ownership remains pending",
         )
     if context.public_session_id is None:
+        context = resume_context(db, context, request)
         operations.controlled(db, context, conv)
     row = get_owned(db, ConversationAttachment, context, aid, lock=True)
     row.status = "ready"
@@ -181,8 +190,10 @@ def download(db, context, cid, aid, request):
         from support_agent.services.public_delivery import delivery_guard
 
         context = delivery_guard(db, context, request)
-    conversation(db, context, cid, lock=True)
-    row = get_owned(db, ConversationAttachment, context, aid, lock=True)
+    conversation(db, context, cid, read_lock=True)
+    row = get_owned(db, ConversationAttachment, context, aid, read_lock=True)
+    if row.conversation_id != cid:
+        raise missing()
     if row.status != "ready" or row.sha256 != expected or sha256(data).hexdigest() != expected:
         raise AppError(409, "attachment_changed", "Attachment integrity or visibility changed")
     if (
@@ -191,4 +202,5 @@ def download(db, context, cid, aid, request):
         and row.visitor_session_id != context.public_session_id
     ):
         raise missing()
+    resume_context(db, context, request)
     return data, row.filename

@@ -5,11 +5,12 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
 from sqlalchemy import func, null, select
 
 from support_agent.autonomy import MAX_MODEL_STEPS
 from support_agent.db import set_tenant
-from support_agent.dependencies import resume_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError, forbidden
 from support_agent.models import (
     AgentConfig,
@@ -22,6 +23,7 @@ from support_agent.models import (
 from support_agent.prompting import BASE, EVIDENCE_OUTPUT, input_size
 from support_agent.providers import ModelToolCall, ProviderFailure
 from support_agent.rag_schemas import Citation, SearchHit
+from support_agent.retrieval import reference_is_safe
 from support_agent.schemas import RuntimeConfig
 from support_agent.services import (
     chat,
@@ -33,7 +35,8 @@ from support_agent.services import (
     workspace,
 )
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.memory import sensitive
+from support_agent.services.resources import get_owned, reject_source_contention
 from support_agent.stream_events import notify
 from support_agent.tool_protocol import AgentTurnOut, ExecutionOut, ToolResult
 
@@ -58,54 +61,68 @@ def executions(db, context, call_id):
     ).all()
 
 
-def current_citations(db, context, call, request, allowed, *, current_only=None):
-    from uuid import UUID
-
+def current_citations(db, context, call, request, allowed, *, current_only=None, nowait=False):
     if context.public_session_id is not None and call.agent_config_id != context.agent_config_id:
         return False
-    citations = (call.result or {}).get("citations", [])
+    stored = (call.result or {}).get("citations", [])
+    if not isinstance(stored, list):
+        return False
+    try:
+        citations = [Citation.model_validate(item, extra="forbid") for item in stored]
+    except ValidationError:
+        return False
     dependencies = knowledge_provenance.sources(call)
     if dependencies is None:
         return call.kind == "tool_execution" and not citations
     if not citations and not dependencies:
         return True
     # Serialize knowledge binding changes with every history/output delivery.
-    get_owned(db, AgentConfig, context, call.agent_config_id, lock=True)
+    get_owned(db, AgentConfig, context, call.agent_config_id, read_lock=True, nowait=nowait)
     allowed = set(allowed) & set(workspace.knowledge_ids(db, context, call.agent_config_id))
     rows = request.app.state.retriever.current_chunks(
         db,
         context,
-        list(dependencies | {UUID(c["chunk_id"]) for c in citations}),
+        list(dependencies | {citation.chunk_id for citation in citations}),
         lock=True,
         current_only=(call.status == "running" or call.kind == "draft")
         if current_only is None
         else current_only,
+        nowait=nowait,
     )
     return all(
         cid in rows and rows[cid][1].knowledge_base_id in allowed for cid in dependencies
     ) and all(
-        UUID(c["chunk_id"]) in rows
-        and rows[UUID(c["chunk_id"])][1].knowledge_base_id in allowed
-        and c["quote"] in rows[UUID(c["chunk_id"])][0].content
-        for c in citations
+        (source := rows.get(citation.chunk_id)) is not None
+        and source[1].id == citation.document_id
+        and source[1].knowledge_base_id in allowed
+        and bool(citation.quote.strip())
+        and citation.quote in source[0].content
+        and reference_is_safe(
+            citation.quote, document_name=citation.document_name, section=citation.section
+        )
+        for citation in citations
     )
 
 
 def output(db, context, call, request):
-    if context.public_session_id is not None:
-        from support_agent.services.public_delivery import delivery_guard
+    public = context.public_session_id is not None
+    with reject_source_contention():
+        if public:
+            from support_agent.services.public_delivery import delivery_guard
 
-        context = delivery_guard(db, context, request)
-    rows = executions(db, context, call.id)
-    tool_execution.ensure_delivery(db, context, call, rows, request)
-    allowed = workspace.knowledge_ids(db, context, call.agent_config_id)
-    valid = current_citations(db, context, call, request, allowed)
+            context = delivery_guard(db, context, request, nowait=True)
+        rows = executions(db, context, call.id)
+        _, memory_expires_at = tool_execution.ensure_delivery(
+            db, context, call, rows, request, nowait=public
+        )
+        allowed = workspace.knowledge_ids(db, context, call.agent_config_id)
+        valid = current_citations(db, context, call, request, allowed, nowait=public)
     citations = (
         [Citation.model_validate(c) for c in (call.result or {}).get("citations", [])]
         if valid
         else []
     )
-    return AgentTurnOut(
+    result = AgentTurnOut(
         conversation_id=call.conversation_id,
         call_id=call.id,
         request_id=request.state.request_id,
@@ -127,30 +144,22 @@ def output(db, context, call, request):
             for row in rows
         ],
     )
+    resume_context(db, context, request)
+    user_memory.check_delivery_expiry(memory_expires_at)
+    return result, memory_expires_at
 
 
 def reserve(db, context, conversation_id, config_id, key, digest, kind, request):
     conv = get_owned(db, Conversation, context, conversation_id, lock=True)
+    context = resume_context(db, context, request)
     if conv.channel == "public" and context.public_session_id is None:
         raise AppError(
             409,
             "public_conversation_requires_visitor",
             "Public AI replies must originate from the visitor entry",
         )
-    existing = db.scalar(
-        select(ModelCall).where(
-            ModelCall.tenant_id == context.tenant_id,
-            ModelCall.conversation_id == conversation_id,
-            ModelCall.idempotency_key == key,
-        )
-    )
+    existing = chat.find_replay(db, context, conversation_id, key, kind, digest)
     if existing:
-        if existing.kind != kind or existing.input_digest != digest:
-            raise AppError(
-                409,
-                "idempotency_conflict",
-                "Key is already associated with another input or endpoint",
-            )
         chat.reconcile_expired(db, context, [existing], request)
         tool_execution.reconcile_executions(db, context, request, call_id=existing.id)
         return existing, False
@@ -204,12 +213,20 @@ def reserve(db, context, conversation_id, config_id, key, digest, kind, request)
 
 def active_config(db, context, call):
     conv = get_owned(db, Conversation, context, call.conversation_id, lock=True)
-    config = get_owned(db, AgentConfig, context, call.agent_config_id, lock=True)
+    config = get_owned(db, AgentConfig, context, call.agent_config_id, read_lock=True)
     if not config.enabled or config.version != call.config_version or conv.status != "open":
         raise AppError(
             409, "agent_configuration_changed", "Agent or conversation changed during execution"
         )
     return config
+
+
+def _flush_messages(db, context, request):
+    db.flush()
+    if context.public_session_id is not None:
+        from support_agent.services.public_delivery import check_visitor_expiry
+
+        check_visitor_expiry(request.state.visitor_authorized_until)
 
 
 def finish(
@@ -250,6 +267,7 @@ def finish(
                 source="agent",
                 role="assistant",
                 content=answer,
+                created_at=func.clock_timestamp(),
                 message_metadata={
                     "final": True,
                     "citations": call.result["citations"],
@@ -270,11 +288,16 @@ def finish(
         outcome="failure" if error else "rejected" if refused else "success",
         reason=call.error_category,
     )
-    db.flush()
+    if answer:
+        _flush_messages(db, context, request)
+    else:
+        db.flush()
 
 
 def context_after_io(db, context, call_id, request):
     try:
+        if context.public_session_id is None:
+            return locked_staff_context(db, context, request)
         return resume_context(db, context, request)
     except AppError:
         db.rollback()
@@ -298,12 +321,17 @@ def history(db, context, conversation_id, request, allowed_knowledge):
             ModelCall.tenant_id == context.tenant_id,
             ModelCall.conversation_id == conversation_id,
             ModelCall.kind.in_(["agent", "chat"]),
-            ModelCall.status.in_(["answered", "unresolved"]),
+            ModelCall.status.in_(["answered", "unresolved", "failed"]),
         )
         .order_by(ModelCall.created_at.desc(), ModelCall.id.desc())
         .limit(4)
     ).all()
     for call in reversed(rows):
+        if call.status == "failed":
+            pairs.clear()
+            dependencies.clear()
+            knowledge_dependencies.clear()
+            continue
         if call.kind == "chat":
             items, sources = chat.history_messages(
                 db,
@@ -313,6 +341,10 @@ def history(db, context, conversation_id, request, allowed_knowledge):
                 calls=[call],
                 knowledge_base_ids=allowed_knowledge,
             )
+            if not items:
+                pairs.clear()
+                dependencies.clear()
+                knowledge_dependencies.clear()
             pairs.extend(items)
             knowledge_dependencies |= sources
             continue
@@ -325,15 +357,25 @@ def history(db, context, conversation_id, request, allowed_knowledge):
             )
             .order_by(Message.created_at, Message.id)
         ).all()
-        if not messages or messages[0].role != "user":
+        if not messages or messages[0].role != "user" or sensitive(messages[0].content):
+            pairs.clear()
+            dependencies.clear()
+            knowledge_dependencies.clear()
             continue
         pairs.append({"role": "user", "content": messages[0].content})
+        final = messages[-1]
+        if (
+            final.role != "assistant"
+            or not final.message_metadata.get("final")
+            or sensitive(final.content)
+        ):
+            continue
         if (call.result or {}).get("user_memory_dependencies") or not current_citations(
             db, context, call, request, allowed_knowledge, current_only=True
         ):
             continue
         try:
-            linked = tool_execution.ensure_delivery(
+            linked, _ = tool_execution.ensure_delivery(
                 db, context, call, executions(db, context, call.id), request
             )
         except AppError:
@@ -341,10 +383,9 @@ def history(db, context, conversation_id, request, allowed_knowledge):
         ids = {str(row.id) for row in linked if row.status != "denied"}
         if len(dependencies | ids) > 60:
             continue
-        if messages[-1].message_metadata.get("final"):
-            dependencies |= ids
-            knowledge_dependencies |= knowledge_provenance.sources(call)
-            pairs.append({"role": "assistant", "content": messages[-1].content})
+        dependencies |= ids
+        knowledge_dependencies |= knowledge_provenance.sources(call)
+        pairs.append({"role": "assistant", "content": final.content})
     return pairs[-8:], sorted(dependencies), knowledge_dependencies
 
 
@@ -485,8 +526,6 @@ def tool_evidence(
     """Supplement search receipts with complete authorized chunks that fit the next input."""
     from uuid import UUID
 
-    from support_agent.retrieval import reference_is_safe
-
     ids = list(
         dict.fromkeys(
             UUID(hit["chunk_id"])
@@ -558,7 +597,9 @@ def digest(data, kind):
     ).hexdigest()
 
 
-def turn(db, context, conversation_id, data, request):
+def turn(db, context, conversation_id, data, request, *, call_id_only=False):
+    if context.public_session_id is None:
+        context = locked_staff_context(db, context, request)
     call, fresh = reserve(
         db,
         context,
@@ -570,7 +611,10 @@ def turn(db, context, conversation_id, data, request):
         request,
     )
     if not fresh:
-        return output(db, context, call, request)
+        if call_id_only:
+            return call.id
+        result, _ = output(db, context, call, request)
+        return result
     call_id = call.id
     db.add(
         Message(
@@ -585,6 +629,7 @@ def turn(db, context, conversation_id, data, request):
             message_metadata={},
         )
     )
+    _flush_messages(db, context, request)
     db.commit()
     started = time.monotonic()
     deadline = started + TURN_SECONDS
@@ -594,11 +639,13 @@ def turn(db, context, conversation_id, data, request):
         from support_agent.services import memory
 
         context = context_after_io(db, context, call_id, request)
+        get_owned(db, Conversation, context, conversation_id, lock=True)
         call = tool_execution.live_call(db, context, call_id)
         # Summary refresh has no retrieval dependency. Build the knowledge input
         # once afterwards, rather than repeating paid recall when memory changes.
         refreshed = memory.refresh(db, context, call, request, int(deadline - time.monotonic()))
         context = context_after_io(db, context, call_id, request)
+        get_owned(db, Conversation, context, conversation_id, lock=True)
         call = tool_execution.live_call(db, context, call_id)
         messages, evidence, knowledge_enabled = prompt(
             db, context, call, data, request, use_memory=refreshed.use_memory, deadline=deadline
@@ -636,17 +683,7 @@ def turn(db, context, conversation_id, data, request):
                     refused_reason="insufficient_evidence",
                 )
                 break
-            specs = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t.key,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    },
-                }
-                for t in tools
-            ]
+            specs = [tool_execution.provider_tool_spec(tool) for tool in tools]
             provider_tools = specs if specs or not knowledge_enabled else None
             first_reasoning = not any(s.get("purpose") == "agent_reasoning" for s in call.steps)
             trim_context(
@@ -710,7 +747,7 @@ def turn(db, context, conversation_id, data, request):
                 raise AppError(409, "turn_timeout", "Agent turn time budget exhausted")
             if failure:
                 raise AppError(409, failure.category, "Model request failed")
-            context = resume_context(db, context, request)
+            context = context_after_io(db, context, call_id, request)
             get_owned(db, Conversation, context, conversation_id, lock=True)
             call = tool_execution.live_call(db, context, call_id)
             active_config(db, context, call)
@@ -807,9 +844,11 @@ def turn(db, context, conversation_id, data, request):
                     model_call_id=call_id,
                     role="assistant",
                     content="",
+                    created_at=func.clock_timestamp(),
                     message_metadata={"tool_calls": [{"id": c.id, "name": c.name} for c in calls]},
                 )
             )
+            _flush_messages(db, context, request)
             db.commit()
             handoff = False
             pending_tool_rows = []
@@ -821,12 +860,23 @@ def turn(db, context, conversation_id, data, request):
                 )
                 seen.add(model_call.id)
                 context = context_after_io(db, context, call_id, request)
-                tool_execution.ensure_delivery(db, context, call, [row], request)
+                get_owned(db, Conversation, context, conversation_id, lock=True)
+                call = tool_execution.live_call(db, context, call_id)
+                public = context.public_session_id is not None
+                with reject_source_contention():
+                    if public:
+                        from support_agent.services.public_delivery import delivery_guard
+
+                        # The tool ran in a previous transaction. Even a denied
+                        # tool result needs the current entry before it becomes a message.
+                        context = delivery_guard(db, context, request, nowait=True)
+                    tool_execution.ensure_delivery(db, context, call, [row], request, nowait=public)
                 pending_tool_rows.append(row)
                 if row.tool_name == "human_handoff" and row.status == "succeeded":
                     handoff = True
                     break
                 messages.append(tool_execution.tool_message(db, context, row))
+                _flush_messages(db, context, request)
                 db.commit()
             if handoff:
                 break
@@ -854,8 +904,11 @@ def turn(db, context, conversation_id, data, request):
     get_owned(db, Conversation, context, conversation_id, lock=True)
     call = get_owned(db, ModelCall, context, call_id, lock=True)
     call.elapsed_ms = int((time.monotonic() - started) * 1000)
+    if call_id_only:
+        return call.id
     try:
-        return output(db, context, call, request)
+        result, _ = output(db, context, call, request)
+        return result
     except AppError as exc:
         # A final delivery denial must not roll back accounting into a still-running reservation.
         db.rollback()
@@ -872,6 +925,8 @@ def execute_direct(db, context, tool_id, data, request):
         from support_agent.services.approvals import preflight
 
         context = preflight(db, context, tool_id, data, request)
+    else:
+        context = locked_staff_context(db, context, request)
     tool = get_owned(db, ToolDefinition, context, tool_id)
     key = tool.key
     call, fresh = reserve(
@@ -903,6 +958,7 @@ def execute_direct(db, context, tool_id, data, request):
                 approval_id=data.approval_id,
             )
             context = context_after_io(db, context, call_id, request)
+            get_owned(db, Conversation, context, data.conversation_id, lock=True)
             call = get_owned(db, ModelCall, context, call_id, lock=True)
             tool_execution.ensure_delivery(db, context, call, [row], request)
             finish(

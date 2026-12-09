@@ -1,4 +1,17 @@
 import { readEvents } from "./stream.js";
+import { sessionState } from "./storage.js";
+
+export async function readHistoryByIds(ids, load, isCurrent) {
+  const unique = [...new Set(ids)];
+  const checked = new Map();
+  for (let start = 0; start < unique.length && isCurrent(); start += 100) {
+    const query = new URLSearchParams();
+    for (const id of unique.slice(start, start + 100)) query.append("id", id);
+    for (const row of await load(query)) checked.set(row.id, row);
+  }
+  return isCurrent() ? checked : null;
+}
+
 const errors = {
   idempotency_conflict: "请求标识已用于其他输入，请先核对原操作，不要盲目更换标识重试。",
   storage_unavailable: "文档存储不可用或内容不匹配，请保留原文件并联系管理员检查。",
@@ -19,6 +32,7 @@ const errors = {
   credential_ref_immutable: "凭证引用不可改名，请创建新的凭证引用。",
   provider_unavailable: "模型服务暂不可用，请检查服务配置并稍后重试。",
   provider_busy: "模型服务繁忙，请稍后重试。",
+  provider_dispatch_window_expired: "付费派发窗口已结束，模型请求尚未发送。",
   conversation_closed: "会话已结束，请重新开始。",
   base_url_not_allowed:
     "模型地址未被部署方批准。请检查 HTTPS 地址和主机白名单。",
@@ -32,6 +46,10 @@ const errors = {
   credential_unavailable: "凭证不可用，请由管理员检查。",
   version_conflict: "配置已被更新，请重新打开后保存。",
   conversation_busy: "该会话仍在执行，请等待后使用原请求重试。",
+  source_review_busy: "来源正在更新，请稍后重试。本次复核未完成。",
+  database_unavailable: "数据库暂不可用，请核对当前记录后再重试。",
+  transaction_outcome_unknown: "本次提交结果未知。请先核对当前状态，再决定是否重试。",
+  user_memory_changed: "个人记忆已变化或过期，请重新读取近期消息。",
   human_handling_active: "当前会话正在等待或由人工处理，AI 回复已暂停。",
   token_budget_exceeded: "保守 Token 预算不足，请检查用量限制。",
   summary_source_too_large:
@@ -102,6 +120,10 @@ export function createClient() {
           const result = await readEvents(response, (event, value) => {
             assertCurrent();
             options.onEvent(event, value);
+          }).catch((error) => {
+            assertCurrent();
+            if (error.status === 401) unauthorized();
+            throw error;
           });
           assertCurrent();
           return result;
@@ -143,4 +165,31 @@ export async function requestIdentity(payload, previous) {
   return previous?.digest === digest
     ? previous
     : { digest, key: crypto.randomUUID() };
+}
+
+function readSend(key) {
+  try {
+    return JSON.parse(sessionState.get(key));
+  } catch {
+    return null;
+  }
+}
+
+export async function staffSendIdentity(prefix, content, human, agent) {
+  const { digest, key } = await requestIdentity({ content });
+  const storageKey = `${prefix}.${digest}`;
+  const stored = readSend(storageKey);
+  const legacy = readSend(prefix);
+  let send = stored || { key, mode: human ? "human" : "ai", agent: human ? undefined : agent };
+  if (!stored && legacy?.digest) {
+    for (const mode of legacy.mode ? [legacy.mode] : ["human", "ai"]) {
+      const priorAgent = legacy.agent || agent;
+      const payload = mode === "human" ? { role: "assistant", content } : { agent_config_id: priorAgent, content };
+      if ((await requestIdentity(payload)).digest === legacy.digest) {
+        send = { key: legacy.key, mode, agent: mode === "ai" ? priorAgent : undefined };
+        break;
+      }
+    }
+  }
+  return { send, storageKey, retireLegacy: legacy?.key === send.key };
 }

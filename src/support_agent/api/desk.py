@@ -3,7 +3,14 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from sqlalchemy import or_, select
 
-from support_agent.dependencies import Database, TenantAdmin, TenantContext
+from support_agent.dependencies import (
+    Database,
+    StaffReadContext,
+    TenantAdmin,
+    TenantContext,
+    locked_staff_context,
+    resume_context,
+)
 from support_agent.desk_schemas import (
     CustomerCreate,
     CustomerLink,
@@ -38,7 +45,7 @@ router = APIRouter(tags=["Private service desk"])
 @router.get("/customers", response_model=list[CustomerOut])
 def customers(
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     q: str | None = Query(None, max_length=120),
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -52,7 +59,7 @@ def create_customer(data: CustomerCreate, request: Request, db: Database, contex
 
 
 @router.get("/customers/{customer_id}", response_model=CustomerOut)
-def customer(customer_id: UUID, db: Database, context: TenantContext):
+def customer(customer_id: UUID, db: Database, context: StaffReadContext):
     return get_owned(db, Customer, context, customer_id)
 
 
@@ -67,7 +74,7 @@ def update_customer(
 def customer_conversations(
     customer_id: UUID,
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
@@ -96,7 +103,7 @@ def customer_conversations(
 def customer_activity(
     customer_id: UUID,
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
@@ -145,14 +152,17 @@ def customer_activity(
 
 
 @router.get("/customers/{customer_id}/export")
-def export_customer(customer_id: UUID, db: Database, context: TenantAdmin):
+def export_customer(customer_id: UUID, request: Request, db: Database, context: TenantAdmin):
+    context = locked_staff_context(db, context, request, admin=True)
     row = get_owned(db, Customer, context, customer_id)
-    return {
+    result = {
         "profile": CustomerOut.model_validate(row),
         "scope": "profile_only",
         "complete_export": False,
         "excluded": ["messages", "tickets", "audit", "backups", "provider_copies"],
     }
+    resume_context(db, context, request, admin=True)
+    return result
 
 
 @router.delete("/customers/{customer_id}", status_code=204)
@@ -166,19 +176,20 @@ def delete_customer(customer_id: UUID, db: Database, context: TenantAdmin):
 
 
 @router.get("/conversations/{conversation_id}/customer", response_model=CustomerOut | None)
-def conversation_customer(conversation_id: UUID, db: Database, context: TenantContext):
+def conversation_customer(conversation_id: UUID, db: Database, context: StaffReadContext):
     return desk.conversation_customer(db, context, conversation_id)
 
 
 @router.get("/customers/{customer_id}/memories", response_model=list[CustomerMemoryOut])
 def memories(
     customer_id: UUID,
+    request: Request,
     db: Database,
     context: TenantContext,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    return customer_memory.listing(db, context, customer_id, limit, offset)
+    return customer_memory.listing(db, context, customer_id, limit, offset, request)
 
 
 @router.put("/customers/{customer_id}/memory-consent", response_model=CustomerOut)
@@ -231,7 +242,7 @@ def link_customer(
 @router.get("/tickets", response_model=list[TicketOut])
 def tickets(
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     status: TicketStatus | None = None,
     customer_id: UUID | None = None,
     conversation_id: UUID | None = None,
@@ -257,7 +268,7 @@ def create_ticket(data: TicketCreate, request: Request, db: Database, context: T
 
 
 @router.get("/tickets/{ticket_id}", response_model=TicketOut)
-def ticket(ticket_id: UUID, db: Database, context: TenantContext):
+def ticket(ticket_id: UUID, db: Database, context: StaffReadContext):
     return get_owned(db, Ticket, context, ticket_id)
 
 
@@ -272,7 +283,7 @@ def update_ticket(
 def ticket_events(
     ticket_id: UUID,
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
@@ -289,7 +300,7 @@ def ticket_events(
 @router.get("/staff-notifications", response_model=list[NotificationOut])
 def notifications(
     db: Database,
-    context: TenantContext,
+    context: StaffReadContext,
     unread: bool = False,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -308,11 +319,14 @@ def notifications(
 
 
 @router.post("/staff-notifications/{notification_id}/read", response_model=NotificationOut)
-def read_notification(notification_id: UUID, db: Database, context: TenantContext):
+def read_notification(
+    notification_id: UUID, request: Request, db: Database, context: TenantContext
+):
     from datetime import UTC, datetime
 
     from support_agent.errors import missing
 
+    context = locked_staff_context(db, context, request)
     row = db.scalar(
         select(StaffNotification)
         .where(
@@ -327,6 +341,7 @@ def read_notification(notification_id: UUID, db: Database, context: TenantContex
     if row.read_at is None:
         row.read_at = datetime.now(UTC)
     db.flush()
+    resume_context(db, context, request)
     return row
 
 

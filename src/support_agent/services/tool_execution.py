@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from jsonschema import Draft202012Validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from support_agent.db import set_tenant
 from support_agent.dependencies import locked_staff_context, resume_context
@@ -23,7 +23,7 @@ from support_agent.models import (
 )
 from support_agent.services import desk_tools
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 from support_agent.services.tool_connectors import (
     PUBLIC_DENIED_KEYS,
     SNAPSHOT_KEYS,
@@ -74,10 +74,10 @@ def proposal_allowed(tool, capability, context, config):
     )
 
 
-def authorized_tools(db, context, config_id, registry):
+def authorized_tools(db, context, config_id, registry, *, read_lock=False):
     config = get_owned(db, AgentConfig, context, config_id)
 
-    tools = db.scalars(
+    query = (
         select(ToolDefinition)
         .join(
             AgentTool,
@@ -94,7 +94,10 @@ def authorized_tools(db, context, config_id, registry):
         )
         .order_by(ToolDefinition.key)
         .limit(33)
-    ).all()
+    )
+    if read_lock:
+        query = query.with_for_update(read=True, of=(ToolDefinition, AgentTool))
+    tools = db.scalars(query.execution_options(populate_existing=True)).all()
     if len(tools) > 32:
         raise AppError(409, "too_many_tools", "At most 32 tool grants can be advertised")
     return [
@@ -108,6 +111,17 @@ def authorized_tools(db, context, config_id, registry):
         and bound_capability(tool, registry)[1] is None
         and proposal_allowed(tool, registry.get(tool.key, tool.version), context, config)
     ]
+
+
+def provider_tool_spec(tool):
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.key,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        },
+    }
 
 
 def live_call(db, context, call_id):
@@ -164,7 +178,7 @@ def finish_execution(
     db.flush()
 
 
-def reconcile_executions(db, context, request, *, call_id=None):
+def reconcile_executions(db, context, request, *, call_id=None, nowait=False):
     query = select(ToolExecution).where(
         ToolExecution.tenant_id == context.tenant_id,
         ToolExecution.status == "running",
@@ -173,7 +187,10 @@ def reconcile_executions(db, context, request, *, call_id=None):
     if call_id is not None:
         query = query.where(ToolExecution.model_call_id == call_id)
     for row in db.scalars(
-        query.limit(100).with_for_update().execution_options(populate_existing=True)
+        query.order_by(ToolExecution.id)
+        .limit(100)
+        .with_for_update(nowait=nowait)
+        .execution_options(populate_existing=True)
     ):
         finish_execution(db, context, row, request, "failed", "interrupted_result_unknown")
 
@@ -211,6 +228,7 @@ def check_authorization(
     validate_arguments=True,
     lock=True,
     approved=False,
+    nowait=False,
 ):
     conversation = get_owned(
         db, Conversation, context, call.conversation_id, lock=lock, refresh=True
@@ -230,7 +248,7 @@ def check_authorization(
         .execution_options(populate_existing=True)
     )
     if not lock and context.public_session_id is not None:
-        grant_query = grant_query.with_for_update(read=True)
+        grant_query = grant_query.with_for_update(read=True, nowait=nowait)
     grant = db.scalar(grant_query.with_for_update() if lock else grant_query)
     if (
         not tool.enabled
@@ -264,16 +282,16 @@ def check_authorization(
     return capability, None
 
 
-def ensure_delivery(db, context, call, rows, request):
+def ensure_delivery(db, context, call, rows, request, *, nowait=False):
     from support_agent.services import user_memory
 
-    user_memory.ensure_delivery(db, context, call, lock=True)
     # Flattened server-owned provenance survives later turns that paraphrase earlier tool answers.
     dependencies = (call.result or {}).get("tool_dependencies", [])
     linked = (
         db.scalars(
             select(ToolExecution).where(
                 ToolExecution.tenant_id == context.tenant_id,
+                ToolExecution.conversation_id == call.conversation_id,
                 ToolExecution.id.in_(dependencies),
             )
         ).all()
@@ -285,20 +303,19 @@ def ensure_delivery(db, context, call, rows, request):
             409, "tool_dependency_unavailable", "Historical tool provenance is unavailable"
         )
     rows = list({row.id: row for row in [*rows, *linked]}.values())
-    for row in rows:
-        if row.status == "denied":
-            continue
+    active_rows = [row for row in rows if row.status != "denied"]
+    if active_rows:
+        get_owned(db, Conversation, context, call.conversation_id, read_lock=True, nowait=nowait)
+        if nowait:
+            # History/export may carry locks from other calls or pages. Pin even
+            # inherited Agent/grant bindings without waiting on a conflicting writer.
+            for config_id in sorted({row.agent_config_id for row in active_rows}):
+                get_owned(db, AgentConfig, context, config_id, read_lock=True, nowait=True)
+    memory_expires_at = user_memory.ensure_delivery(db, context, call, lock=True, nowait=nowait)
+    for row in active_rows:
         if row.delivery_error:
             raise AppError(409, row.delivery_error, "Tool payload delivery is no longer authorized")
-        if context.public_session_id is not None:
-            db.scalar(
-                select(ToolDefinition)
-                .where(
-                    ToolDefinition.id == row.tool_id, ToolDefinition.tenant_id == context.tenant_id
-                )
-                .with_for_update(read=True)
-            )
-        tool = get_owned(db, ToolDefinition, context, row.tool_id, refresh=True)
+        tool = get_owned(db, ToolDefinition, context, row.tool_id, read_lock=True, nowait=nowait)
         owner = (
             call
             if row.model_call_id == call.id
@@ -316,7 +333,7 @@ def ensure_delivery(db, context, call, rows, request):
             )
             is not None
         )
-        _, reason = check_authorization(
+        capability, reason = check_authorization(
             db,
             context,
             owner,
@@ -326,18 +343,33 @@ def ensure_delivery(db, context, call, rows, request):
             validate_arguments=False,
             lock=False,
             approved=approved_receipt,
+            nowait=nowait,
         )
         if reason:
             raise AppError(409, reason, "Tool payload delivery is no longer authorized")
-        if (
-            row.status == "succeeded"
-            and row.tool_name in SNAPSHOT_KEYS | desk_tools.ALL_KEYS
-            and not still_current(
-                db, context, owner, row.tool_name, row.result, request.app.state.retriever
-            )
-        ):
-            raise AppError(409, "tool_snapshot_changed", "Tool snapshot is no longer current")
-    return rows
+        if row.status == "succeeded":
+            if not Draft202012Validator(capability.output_schema).is_valid(row.result):
+                raise AppError(409, "tool_output_invalid", "Stored tool output is unavailable")
+            if row.tool_name in SNAPSHOT_KEYS | desk_tools.ALL_KEYS:
+                try:
+                    current = still_current(
+                        db,
+                        context,
+                        owner,
+                        row.tool_name,
+                        row.result,
+                        request.app.state.retriever,
+                        nowait=nowait,
+                    )
+                except ValueError:
+                    # Legacy stored references may be strings that are not valid UUIDs.
+                    current = False
+                if not current:
+                    raise AppError(
+                        409, "tool_snapshot_changed", "Tool snapshot is no longer current"
+                    )
+    user_memory.check_delivery_expiry(memory_expires_at)
+    return rows, memory_expires_at
 
 
 def invoke(db, context, call_id, model_tool_call, request, *, deadline=None, approval_id=None):
@@ -655,6 +687,7 @@ def tool_message(db, context, row):
             source="agent",
             role="tool",
             content=content,
+            created_at=func.clock_timestamp(),
             tool_call_id=row.tool_call_id,
             message_metadata={"execution_id": str(row.id)},
         )
@@ -667,8 +700,9 @@ def execution_view(db, context, row, request):
 
     view = ExecutionOut.model_validate(row)
     call = get_owned(db, ModelCall, context, row.model_call_id)
-    try:
-        ensure_delivery(db, context, call, [row], request)
-    except AppError as exc:
-        return view.model_copy(update={"data": None, "delivery_error": exc.code})
+    with reject_source_contention():
+        try:
+            ensure_delivery(db, context, call, [row], request, nowait=True)
+        except AppError as exc:
+            return view.model_copy(update={"data": None, "delivery_error": exc.code})
     return view

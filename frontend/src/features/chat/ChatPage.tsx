@@ -10,10 +10,10 @@ import type {
   Agent,
   TurnOutcome,
 } from "../../types";
-import { requestIdentity } from "../../adapters/identity";
+import { requestIdentity, staffSendIdentity } from "../../adapters/identity";
 import { sessionState } from "../../adapters/storage";
 import { explain } from "../../adapters/errors";
-import { Message, Pager, date, errorText, phases } from "./shared";
+import { Message, Pager, date, errorText, phases, appendHistory, historyIdsQuery, reconcileDemoHistory, readHistoryByIds } from "./shared";
 import { Operations } from "./Operations";
 import { PersonalReplies, PersonalViews } from "./PersonalTools";
 import { RunInspector } from "./RunInspector";
@@ -364,6 +364,8 @@ function Conversation({
     [historyOffset, setHistoryOffset] = useState(0),
     [historyLoading, setHistoryLoading] = useState(true),
     [historyError, setHistoryError] = useState(""),
+    [historyChecking, setHistoryChecking] = useState(false),
+    [historyCheckError, setHistoryCheckError] = useState(""),
     [readError, setReadError] = useState(""),
     [newMessages, setNewMessages] = useState(false),
     [sourceFocus, setSourceFocus] = useState<Row | null>(null),
@@ -384,10 +386,12 @@ function Conversation({
     [runs, setRuns] = useState<Row[]>([]),
     [runsError, setRunsError] = useState(""),
     [result, setResult] = useState<any>(null),
+    [accessDenied, setAccessDenied] = useState(false),
     [stale, setStale] = useState(false),
     [historyReload, setHistoryReload] = useState(0);
   const controller = useRef(new AbortController()),
-    pending = useRef<any>(null),
+    sendController = useRef<AbortController | null>(null),
+    wakeHistory = useRef(() => {}),
     state = useRef({ c, historyOffset, busy }),
     latest = useRef<string | null>(null),
     readPosition = useRef<string | null>(null),
@@ -395,9 +399,30 @@ function Conversation({
     committedRead = useRef<string | null>(null),
     historyEpoch = useRef(0),
     historyInFlight = useRef(false),
+    historyNeedsCheck = useRef(false),
+    runsEpoch = useRef(0),
+    runningCall = useRef(false),
+    sourceEpoch = useRef(0),
+    messagesRef = useRef(messages),
     agentRef = useRef(agent);
   const scroll = useThreadScroll(messages, historyOffset, historyLoading);
   agentRef.current = agent;
+  function showMessages(rows: Row[]) {
+    messagesRef.current = rows;
+    setMessages(rows);
+  }
+  function requireHistoryCheck() {
+    if (api.mode === "demo" || historyNeedsCheck.current) return;
+    historyNeedsCheck.current = true;
+    committedRead.current = null;
+    sourceEpoch.current++;
+    setHistoryChecking(true);
+    setHistoryCheckError("");
+    setSourceFocus(null);
+    setSourceError("");
+    setPreview("");
+    setResult(null);
+  }
   state.current = { c, historyOffset, busy };
   const key = `support.pending.${tenant}.${user.id}.${c.id}`;
   const draftKey = `support.draft.${tenant}.${user.id}.${c.id}`;
@@ -418,53 +443,56 @@ function Conversation({
   useEffect(() => { if (content) sessionState.set(draftKey, content); else sessionState.remove(draftKey); }, [content, draftKey]);
   useEffect(() => {
     controller.current = new AbortController();
-    pending.current = (() => {
-      try {
-        return JSON.parse(sessionState.get(key) || "null");
-      } catch {
-        return null;
-      }
-    })();
     return () => {
       controller.current.abort();
+      sendController.current?.abort();
       onBusy(false);
     };
   }, [key]);
   useEffect(() => {
     // Effects run after the transcript has committed. Never acknowledge a page
     // that was merely fetched, or messages outside the visible latest transcript.
-    committedRead.current = !historyLoading && !historyError && historyOffset === 0 ? messages.at(-1)?.id || null : null;
+    committedRead.current = !historyLoading && !historyChecking && !historyError && historyOffset === 0 ? messages.at(-1)?.id || null : null;
     if (committedRead.current) void markVisibleRead(committedRead.current, controller.current.signal);
-  }, [messages, historyLoading, historyError, historyOffset]);
+  }, [messages, historyLoading, historyChecking, historyError, historyOffset]);
   async function readRuns() {
+    const ticket = ++runsEpoch.current;
+    const signal = controller.current.signal;
     try {
       const r = await api.request<Row[]>(
         `/conversations/${c.id}/calls?limit=5`,
-        { signal: controller.current.signal },
+        { signal },
       );
-      if (controller.current.signal.aborted) return;
+      if (signal.aborted || ticket !== runsEpoch.current) return;
+      runningCall.current = r[0]?.status === "running";
       setRuns(r);
       setRunsError("");
-    } catch (e) {
-      if (!controller.current.signal.aborted) setRunsError(errorText(e));
+    } catch (e: any) {
+      if (!signal.aborted && ticket === runsEpoch.current) {
+        if ([401, 403, 404, 410].includes(e.status)) clearDelivery();
+        setRunsError(errorText(e));
+      }
     }
   }
   useEffect(() => {
     readRuns();
   }, [api, c.id, initial.version]);
   useEffect(() => {
+    if (initial.version < state.current.c.version) return;
+    state.current.c = initial;
     setC(initial);
     setStale(false);
-    setHistoryReload((v) => v + 1);
+    wakeHistory.current();
   }, [initial]);
   useEffect(() => {
     setSourceFocus(null);
     setSourceError("");
     if (!sourceMessageId) return;
     const ctrl = new AbortController();
+    const ticket = ++sourceEpoch.current;
     api.request<Row>(`/conversations/${c.id}/messages/${encodeURIComponent(sourceMessageId)}`, { signal: ctrl.signal })
-      .then((message) => { if (!ctrl.signal.aborted) setSourceFocus(message); })
-      .catch((e) => { if (!ctrl.signal.aborted) setSourceError(errorText(e)); });
+      .then((message) => { if (!ctrl.signal.aborted && ticket === sourceEpoch.current) setSourceFocus(message); })
+      .catch((e) => { if (!ctrl.signal.aborted && ticket === sourceEpoch.current) setSourceError(errorText(e)); });
     return () => ctrl.abort();
   }, [api, c.id, sourceMessageId]);
   useEffect(() => {
@@ -479,18 +507,25 @@ function Conversation({
         { signal: ctrl.signal },
       )
       .then((r) => {
-        if (ctrl.signal.aborted || ticket !== historyEpoch.current) return;
-        setMessages(r);
+        if (ctrl.signal.aborted || ticket !== historyEpoch.current || historyOffset !== state.current.historyOffset) return;
+        showMessages(r);
         if (!historyOffset) {
           latest.current = r.at(-1)?.id || null;
           setNewMessages(!scroll.nearBottom.current);
         }
       })
       .catch((e) => {
-        if (!ctrl.signal.aborted) setHistoryError(errorText(e));
+        if (!ctrl.signal.aborted && ticket === historyEpoch.current && historyOffset === state.current.historyOffset) {
+          if ([401, 403, 404, 410].includes(e.status)) clearDelivery();
+          setHistoryError(errorText(e));
+        }
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) { historyInFlight.current = false; setHistoryLoading(false); }
+        if (!ctrl.signal.aborted && ticket === historyEpoch.current) {
+          historyInFlight.current = false;
+          setHistoryLoading(false);
+          if (historyNeedsCheck.current) wakeHistory.current();
+        }
       });
     return () => { ctrl.abort(); historyInFlight.current = false; };
   }, [api, c.id, historyOffset, historyReload]);
@@ -528,25 +563,21 @@ function Conversation({
     };
   }, [api, c.id, agentQuery, agentOffset, agentReload]);
   function update(next: ConversationRecord) {
-    setC((old) => {
-      if (
-        old.version !== next.version ||
-        old.assignee_id !== next.assignee_id ||
-        old.support_state !== next.support_state ||
-        old.status !== next.status
-      )
-        setStale(true);
-      return next;
-    });
+    if (next.version < state.current.c.version) return false;
+    if (next.version !== state.current.c.version) setStale(true);
+    state.current.c = next;
+    setC(next);
+    return true;
   }
   useEffect(() => {
-    if (suspended) return;
+    if (suspended || accessDenied) return;
     let stopped = false,
       paused = false,
       timer: ReturnType<typeof setTimeout>,
       pollController: AbortController | undefined,
       failures = 0,
-      inFlight = false;
+      inFlight = false,
+      wakeRequested = false;
     const active = () =>
       !stopped &&
       !paused &&
@@ -558,8 +589,14 @@ function Conversation({
     async function poll() {
       if (!active() || inFlight) return;
       inFlight = true;
+      wakeRequested = false;
+      let more = false;
       const request = new AbortController();
       pollController = request;
+      const pollEpoch = historyEpoch.current;
+      const pollOffset = state.current.historyOffset;
+      const currentPage = () => active() && !request.signal.aborted &&
+        pollEpoch === historyEpoch.current && pollOffset === state.current.historyOffset;
       try {
         const next = await api.request<ConversationRecord>(
           `/conversations/${initial.id}`,
@@ -567,24 +604,55 @@ function Conversation({
             signal: request.signal,
           },
         );
-        if (!active() || request.signal.aborted) return;
-        const wasClosed = state.current.c.status === "closed";
-        update(next);
-        state.current.c = next;
-        if (next.status !== "open") {
-          if (!wasClosed) {
-            setHistoryOffset(0);
-            setHistoryReload((v) => v + 1);
+        if (!currentPage()) return;
+        if (!update(next)) return;
+        if (historyNeedsCheck.current) {
+          if (historyInFlight.current) return;
+          const displayed = messagesRef.current;
+          const ids = displayed.map((row) => row.id);
+          const anchor = latest.current;
+          if (anchor) ids.push(anchor);
+          if (sourceMessageId) ids.push(sourceMessageId);
+          const sourceTicket = ++sourceEpoch.current;
+          const checked = await readHistoryByIds(ids, (query) =>
+            api.request<Row[]>(`/conversations/${initial.id}/messages?${query}`, { signal: request.signal }), currentPage);
+          if (!checked || !currentPage()) return;
+          const rows = displayed.flatMap((row) => checked.get(row.id) || []);
+          showMessages(rows);
+          if (anchor && !checked.has(anchor)) latest.current = rows.at(-1)?.id || null;
+          if (sourceMessageId && sourceTicket === sourceEpoch.current) {
+            const focused = checked.get(sourceMessageId);
+            setSourceFocus(focused || null);
+            setSourceError(focused ? "" : "消息不再可用。");
           }
-          return;
+          historyNeedsCheck.current = false;
+          setHistoryCheckError("");
+          setHistoryChecking(false);
         }
-        if (wasClosed) {
-          setHistoryOffset(0);
-          setHistoryReload((v) => v + 1);
-          return;
+        if (api.mode === "demo" && !state.current.busy && !historyInFlight.current) {
+          const epoch = historyEpoch.current, offset = state.current.historyOffset;
+          const capturedIds = messagesRef.current.slice(-100).map((message) => message.id);
+          const runsTicket = ++runsEpoch.current, sourceTicket = ++sourceEpoch.current;
+          const [checked, calls, focused] = await Promise.all([
+            api.request<Row[]>(`/conversations/${initial.id}/messages?${historyIdsQuery(capturedIds, true)}`, { signal: request.signal }),
+            api.request<Row[]>(`/conversations/${initial.id}/calls?limit=5`, { signal: request.signal }),
+            sourceMessageId ? api.request<Row>(`/conversations/${initial.id}/messages/${encodeURIComponent(sourceMessageId)}`, { signal: request.signal }).then((value) => ({ value, error: "" }), (error) => ({ value: null, error: errorText(error) })) : Promise.resolve(null),
+          ]);
+          if (!active() || request.signal.aborted || state.current.busy || epoch !== historyEpoch.current || offset !== state.current.historyOffset) return;
+          showMessages(reconcileDemoHistory(messagesRef.current, checked, capturedIds));
+          if (runsTicket === runsEpoch.current) {
+            setRuns(calls);
+            setRunsError("");
+            setResult((old: any) => old ? calls.find((call) => call.id === (old.call_id || old.id)) || null : old);
+          }
+          if (sourceMessageId && sourceTicket === sourceEpoch.current && focused) {
+            setSourceFocus(focused.value);
+            setSourceError(focused.error);
+          }
         }
         if (!state.current.busy && !historyInFlight.current) {
           const epoch = historyEpoch.current;
+          const offset = state.current.historyOffset;
           const anchor = latest.current;
           const r = await api.request<Row[]>(
             `/conversations/${initial.id}/messages?${anchor ? "limit=100&after=" + encodeURIComponent(anchor) : "newest=true&limit=50&offset=0"}`,
@@ -593,153 +661,205 @@ function Conversation({
           if (
             !active() ||
             request.signal.aborted ||
+            state.current.busy ||
+            offset !== state.current.historyOffset ||
             epoch !== historyEpoch.current
           )
             return;
           if (r.length) {
             latest.current = r.at(-1)!.id;
+            more = Boolean(anchor) && r.length === 100;
             if (state.current.historyOffset === 0)
-              setMessages((old) =>
-                anchor
-                  ? [
-                      ...old,
-                      ...r.filter((m) => !old.some((o) => o.id === m.id)),
-                    ]
-                  : r,
-              );
+              showMessages(anchor ? appendHistory(messagesRef.current, r) : r);
             setNewMessages(state.current.historyOffset !== 0 || !scroll.nearBottom.current);
           }
           // Retry only already rendered positions. Newly fetched rows are
           // acknowledged by the post-commit effect, not from this network task.
           if (!r.length && committedRead.current) await markVisibleRead(committedRead.current, request.signal);
+          if (api.mode !== "demo" && !more && (runningCall.current || r.some((m) => m.model_call_id))) void readRuns();
         }
         failures = 0;
       } catch (e: any) {
-        if (!request.signal.aborted) {
-          if ([401, 403, 404, 410].includes(e.status)) {
+        if (currentPage()) {
+          if (e.code === "history_cursor_unavailable") {
+            if (api.mode === "demo") latest.current = null;
+            else requireHistoryCheck();
+            wakeRequested = true;
+          } else if ([401, 403, 404, 410].includes(e.status)) {
             stopped = true;
-            setMessages([]);
-            setPreview("");
-            setRuns([]);
-            setStale(true);
+            clearDelivery();
             setError(errorText(e));
-          } else failures = Math.min(4, failures + 1);
+          } else {
+            if (!e.status || e.status >= 500 || e.code === "user_memory_changed") requireHistoryCheck();
+            if (historyNeedsCheck.current) setHistoryCheckError(errorText(e));
+            failures = Math.min(4, failures + 1);
+          }
         }
       } finally {
         inFlight = false;
-        schedule(Math.min(60000, (state.current.c.status === "closed" ? 30000 : 5000) * 2 ** failures));
+        schedule(wakeRequested ? 0 : more ? 100 : Math.min(60000, (state.current.c.status === "closed" ? 30000 : 5000) * 2 ** failures));
       }
     }
     const hide = () => {
       clearTimeout(timer);
       pollController?.abort();
     };
-    const visibility = () => (document.hidden ? hide() : schedule());
+    const wake = () => {
+      if (!active()) return;
+      wakeRequested = true;
+      if (!inFlight) schedule(0);
+    };
+    wakeHistory.current = wake;
+    const reconnect = () => {
+      if (!active()) return;
+      if (api.mode !== "demo") {
+        pollController?.abort();
+        requireHistoryCheck();
+      }
+      if (!state.current.busy) {
+        setPreview("");
+        setResult(null);
+        void readRuns();
+      }
+      wake();
+    };
+    const visibility = () => (document.hidden ? hide() : reconnect());
     const pagehide = () => {
       paused = true;
       hide();
     };
     const pageshow = () => {
       paused = false;
-      schedule();
+      reconnect();
     };
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", pagehide);
     window.addEventListener("pageshow", pageshow);
+    window.addEventListener("online", reconnect);
     schedule();
     return () => {
       stopped = true;
+      wakeHistory.current = () => {};
       hide();
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", pagehide);
       window.removeEventListener("pageshow", pageshow);
+      window.removeEventListener("online", reconnect);
     };
-  }, [api, initial.id, suspended]);
+  }, [api, initial.id, suspended, sourceMessageId, accessDenied]);
   const human = c.support_state === "human",
     canHuman = role === "admin" || c.assignee_id === user.id,
     canSend =
-      !suspended &&
+      !suspended && !accessDenied &&
       c.status === "open" &&
       (human
         ? canHuman
         : c.support_state === "ai" &&
           c.channel !== "public" &&
           agents.some((a) => a.id === agent && a.enabled));
+  function clearDelivery() {
+    sendController.current?.abort();
+    historyEpoch.current++;
+    runsEpoch.current++;
+    runningCall.current = false;
+    sourceEpoch.current++;
+    historyInFlight.current = false;
+    historyNeedsCheck.current = false;
+    latest.current = null;
+    committedRead.current = null;
+    setHistoryLoading(false);
+    showMessages([]);
+    setHistoryChecking(false);
+    setNewMessages(false);
+    setPreview("");
+    setRuns([]);
+    setResult(null);
+    setSourceFocus(null);
+    setAccessDenied(true);
+    setStale(true);
+  }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy || !canSend || !content.trim()) return;
+    if (state.current.busy || !canSend || !content.trim()) return;
+    const send = new AbortController();
+    sendController.current = send;
+    state.current.busy = true;
     setBusy(true);
     onBusy(true);
     setError("");
     setPreview("");
     setResult(null);
     const submitted = content;
+    let manual = human;
+    let persisted = true;
+    const message = { role: "assistant", content: submitted };
     try {
-      if (human) {
-        const payload = { role: "assistant", content: submitted };
-        pending.current = await requestIdentity(payload, pending.current);
-        if (controller.current.signal.aborted) return;
-        sessionState.set(key, JSON.stringify(pending.current));
-        await api.request(`/conversations/${c.id}/messages`, {
+      const pending = await staffSendIdentity(key, submitted, human, agent);
+      if (send.signal.aborted) return;
+      manual = pending.send.mode === "human";
+      persisted = sessionState.set(pending.storageKey, JSON.stringify(pending.send));
+      let outcome: TurnOutcome | undefined;
+      if (manual) {
+        const receipt = await api.request<Row>(`/conversations/${c.id}/messages`, {
           method: "POST",
-          body: { ...payload, idempotency_key: pending.current.key },
-          signal: controller.current.signal,
+          body: { ...message, idempotency_key: pending.send.key },
+          signal: send.signal,
         });
-        pending.current = null;
-        sessionState.remove(key);
+        if (!receipt?.id || receipt.conversation_id !== c.id || receipt.tenant_id !== tenant || receipt.created_by !== user.id || receipt.role !== "assistant" || receipt.source !== "manual")
+          throw new Error("人工回复回执缺失或归属不符，已保留原请求标识。");
       } else {
-        const payload = { agent_config_id: agent, content: submitted };
-        pending.current = await requestIdentity(payload, pending.current);
-        if (controller.current.signal.aborted) return;
-        sessionState.set(key, JSON.stringify(pending.current));
-        const r = await api.request<TurnOutcome>(
+        outcome = await api.request<TurnOutcome>(
           `/conversations/${c.id}/agent-turns/stream`,
           {
             method: "POST",
-            body: { ...payload, idempotency_key: pending.current.key },
-            signal: controller.current.signal,
+            body: { agent_config_id: pending.send.agent, content: submitted, idempotency_key: pending.send.key },
+            signal: send.signal,
             onEvent: (event, v) => {
+              if (send.signal.aborted) return;
               if (event === "stage") setRunState(phases[v.phase] || v.phase);
               if (event === "delta") setPreview((old) => old + v.text);
               if (event === "discard") setPreview("");
             },
           },
         );
-        setResult(r);
-        if (r.status === "running") {
+        if (send.signal.aborted) return;
+        setResult(outcome);
+        if (outcome.status === "running") {
           setError("原请求仍在执行，请稍后使用相同内容重试。");
-          return;
         }
-        pending.current = null;
-        sessionState.remove(key);
+      }
+      if (send.signal.aborted) return;
+      if (outcome?.status !== "running") {
+        sessionState.remove(pending.storageKey);
+        if (pending.retireLegacy) sessionState.remove(key);
         setPreview("");
       }
-      setContent((old) => (old === submitted ? "" : old));
-      if (historyOffset === 0) setHistoryReload((v) => v + 1);
-      else setNewMessages(true);
+      if (outcome?.status !== "failed" && outcome?.status !== "running")
+        setContent((old) => (old === submitted ? "" : old));
       changed();
       await readRuns();
     } catch (e: any) {
-      if (!controller.current.signal.aborted)
+      if (!send.signal.aborted) {
+        if ([401, 403, 404, 410].includes(e.status)) clearDelivery();
+        else {
+          if (!e.status || e.status >= 500 || ["delivery_changed", "evidence_changed", "user_memory_changed"].includes(e.code)) requireHistoryCheck();
+          void readRuns();
+        }
         setError(
           errorText(e) +
-            (human
+            (manual
               ? " 人工回复结果可能未知；可保留相同内容和原请求标识重试。"
-              : " 可保留相同内容重试，继续使用原请求标识。"),
+              : " 可保留相同内容重试，继续使用原请求标识。") +
+            (persisted ? "" : " 浏览器未能持久保存请求标识，刷新前请先核对历史。"),
         );
+      }
     } finally {
+      if (sendController.current === send) sendController.current = null;
       if (!controller.current.signal.aborted) {
+        state.current.busy = false;
         setBusy(false);
         onBusy(false);
-        try {
-          update(
-            await api.request<ConversationRecord>(`/conversations/${c.id}`, {
-              signal: controller.current.signal,
-            }),
-          );
-        } catch (e) {
-          if (!controller.current.signal.aborted) setError(errorText(e));
-        }
+        if (!send.signal.aborted) wakeHistory.current();
       }
     }
   }
@@ -903,12 +1023,14 @@ function Conversation({
         {c.support_state === "waiting" && (
           <p className="note">正在等待人工接管，AI 回复已暂停。</p>
         )}
-        {(sourceFocus || sourceError) && <section className="panel" aria-label="记忆来源">
+        {!historyChecking && (sourceFocus || sourceError) && <section className="panel" aria-label="记忆来源">
           <h3>记忆来源消息</h3>
           {sourceError ? <p className="error">来源消息不可用：{sourceError}</p> : sourceFocus && <Message message={sourceFocus} highlight />}
           <Button variant="secondary" onPress={() => { setSourceFocus(null); setSourceError(""); scroll.jumpToLatest(); setHistoryOffset(0); setHistoryReload((v) => v + 1); }}>返回最新消息</Button>
         </section>}
-        {historyError ? (
+        {historyChecking ? (
+          <p role="status">{historyCheckError || "正在重新核验历史消息…"} {historyCheckError && <Button variant="secondary" onPress={() => wakeHistory.current()}>重试核验</Button>}</p>
+        ) : historyError ? (
           <p role="alert" className="error">
             {historyError}
             <Button
@@ -918,7 +1040,7 @@ function Conversation({
               重试消息
             </Button>
           </p>
-        ) : historyLoading && !messages.length ? (
+        ) : historyLoading ? (
           <p>正在加载消息…</p>
         ) : (
           <div className="thread" ref={scroll.thread} onScroll={() => {
@@ -938,7 +1060,7 @@ function Conversation({
                     ["rag", "agent"].includes(m.source)
                   }
                 />
-                {m.role === "assistant" && m.model_call_id && c.channel !== "public" && <MemoryUsage callId={m.model_call_id} />}
+                {m.role === "assistant" && m.model_call_id && !m.metadata?.redacted && c.channel !== "public" && <MemoryUsage callId={m.model_call_id} />}
                 </div>
               ))
             ) : (
@@ -1004,7 +1126,7 @@ function Conversation({
             {error}
           </p>
         )}
-        {preview && (
+        {!historyChecking && preview && (
           <article className="message assistant" aria-live="polite">
             {preview}
           </article>
@@ -1012,7 +1134,7 @@ function Conversation({
         {result?.error_category && (
           <p className="warning">{explain(result.error_category)}</p>
         )}
-        {!!result?.executions?.length && (
+        {!historyChecking && !!result?.executions?.length && (
           <details open>
             <summary>工具执行结果</summary>
             {result.executions.map((r: any, i: number) => (
@@ -1029,7 +1151,7 @@ function Conversation({
             ))}
           </details>
         )}
-        <section className="panel">
+        {!historyChecking && <section className="panel">
           <h3>最近运行</h3>
           {runsError ? (
             <p className="error">
@@ -1058,7 +1180,7 @@ function Conversation({
               </details>
             ))
           )}
-        </section>
+        </section>}
       </section>
       <aside className="conversation-detail">
         <Operations

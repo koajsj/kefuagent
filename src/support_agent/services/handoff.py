@@ -1,16 +1,20 @@
 """Staff handoff packet from persisted facts; never an invented model summary."""
 
+from datetime import UTC, datetime
+
 from sqlalchemy import select
 
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError
 from support_agent.models import Collaboration, Conversation, ModelCall, Ticket, ToolExecution
 from support_agent.services import desk, memory, workspace
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 
 
 def packet(db, context, conversation_id, request):
     desk.staff(context)
-    conversation = get_owned(db, Conversation, context, conversation_id)
+    context = locked_staff_context(db, context, request)
+    conversation = get_owned(db, Conversation, context, conversation_id, read_lock=True)
     reason = db.scalar(
         select(Collaboration)
         .where(
@@ -32,6 +36,7 @@ def packet(db, context, conversation_id, request):
     sources = []
     sources_state = "UNKNOWN"
     tools = []
+    memory_expires_at = None
     if call:
         from support_agent.services import agent_turns, tool_execution
 
@@ -59,22 +64,33 @@ def packet(db, context, conversation_id, request):
             }
             for row in executions
         ]
-        try:
-            tool_execution.ensure_delivery(db, context, call, executions, request)
-            allowed = workspace.knowledge_ids(db, context, call.agent_config_id)
-            current = agent_turns.current_citations(db, context, call, request, allowed)
-        except AppError:
-            sources_state = "UNAVAILABLE"
-        else:
-            sources_state = "CURRENT" if current else "UNAVAILABLE"
-            if current:
-                sources = [
-                    {
-                        key: item.get(key)
-                        for key in ("document_id", "document_name", "chunk_id", "page", "section")
-                    }
-                    for item in (call.result or {}).get("citations", [])
-                ]
+        with reject_source_contention():
+            try:
+                _, memory_expires_at = tool_execution.ensure_delivery(
+                    db, context, call, executions, request, nowait=True
+                )
+                allowed = workspace.knowledge_ids(db, context, call.agent_config_id)
+                current = agent_turns.current_citations(
+                    db, context, call, request, allowed, nowait=True
+                )
+            except AppError:
+                sources_state = "UNAVAILABLE"
+            else:
+                sources_state = "CURRENT" if current else "UNAVAILABLE"
+                if current:
+                    sources = [
+                        {
+                            key: item.get(key)
+                            for key in (
+                                "document_id",
+                                "document_name",
+                                "chunk_id",
+                                "page",
+                                "section",
+                            )
+                        }
+                        for item in (call.result or {}).get("citations", [])
+                    ]
     pending = db.scalars(
         select(Ticket)
         .where(
@@ -85,12 +101,16 @@ def packet(db, context, conversation_id, request):
         .order_by(Ticket.updated_at.desc(), Ticket.id)
         .limit(101)
     ).all()
+    summary = memory.payload(db, context, conversation_id)
+    resume_context(db, context, request)
+    if memory_expires_at is not None and memory_expires_at <= datetime.now(UTC):
+        sources, sources_state = [], "UNAVAILABLE"
     return {
         "conversation_id": conversation_id,
         "conversation_version": conversation.version,
         "support_state": conversation.support_state,
         "snapshot_kind": "persisted_fact_summary",
-        "summary": memory.payload(db, context, conversation_id),
+        "summary": summary,
         "reason": (reason.details or {}).get("reason") if reason else None,
         "knowledge_sources": sources,
         "knowledge_sources_state": sources_state,

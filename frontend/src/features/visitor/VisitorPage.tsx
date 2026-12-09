@@ -8,17 +8,19 @@ import { requestIdentity } from "../../adapters/identity";
 import { sessionState } from "../../adapters/storage";
 import { explain } from "../../adapters/errors";
 import type { RequestOptions, Row } from "../../types";
-import { Message, Pager, date, errorText, phases } from "../chat/shared";
+import { Message, Pager, date, errorText, phases, appendHistory, historyIdsQuery, reconcileDemoHistory, readHistoryByIds } from "../chat/shared";
 export function VisitorPage({ publicationId }: { publicationId: string }) {
   return <Visitor key={publicationId} publicationId={publicationId} />;
 }
+type PendingVisitorSend = { key: string; mode?: "human" | "ai" };
+
 function Visitor({ publicationId: pid }: { publicationId: string }) {
   const key = "support.visitor." + pid + "." + (new URL(location.href).searchParams.get("site") || "demo");
   const stored = useRef<any>(
     (() => {
       try {
         const value = JSON.parse(sessionState.get(key) || "null");
-        return value?.session && new Date(value.session.expires_at) > new Date()
+        return value?.session && (value.end_pending === true || new Date(value.session.expires_at) > new Date())
           ? value
           : null;
       } catch {
@@ -34,9 +36,13 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     [offset, setOffset] = useState(0),
     [historyReload, setHistoryReload] = useState(0),
     [loading, setLoading] = useState(true),
+    [historyError, setHistoryError] = useState(""),
+    [historyChecking, setHistoryChecking] = useState(false),
+    [historyCheckError, setHistoryCheckError] = useState(""),
     [error, setError] = useState(""),
     [feedback, setFeedback] = useState(""),
     [busy, setBusy] = useState(false),
+    [endPending, setEndPending] = useState(stored.current?.end_pending === true),
     [closed, setClosed] = useState(false),
     [content, setContent] = useState(() => sessionState.get(key + ".draft") || ""),
     [preview, setPreview] = useState(""),
@@ -51,11 +57,22 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     [ratingLoaded, setRatingLoaded] = useState(false),
     [fatal, setFatal] = useState(false);
   const sessionRef = useRef(session),
-    pending = useRef<any>(stored.current?.pending || null),
+    endPendingRef = useRef(endPending),
+    visitorEpoch = useRef(0),
+    pending = useRef<Record<string, PendingVisitorSend>>(
+      stored.current?.pending_by_input || (stored.current?.pending?.digest ? { [stored.current.pending.digest]: stored.current.pending } : {}),
+    ),
+    wakeHistory = useRef(() => {}),
     life = useRef(new AbortController()),
+    sendController = useRef<AbortController | null>(null),
     latest = useRef<string | null>(null),
+    conversationVersion = useRef(0),
     historyEpoch = useRef(0),
+    runtimeEpoch = useRef(0),
+    runningCall = useRef(false),
     historyInFlight = useRef(false),
+    historyNeedsCheck = useRef(false),
+    messagesRef = useRef(messages),
     current = useRef({ offset, busy, closed });
   useEffect(() => {
     const draftKey = key + ".draft";
@@ -63,27 +80,75 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
   }, [pid, content]);
   const scroll = useThreadScroll(messages, offset, loading);
   sessionRef.current = session;
+  function showMessages(rows: Row[]) {
+    messagesRef.current = rows;
+    setMessages(rows);
+  }
+  function requireHistoryCheck() {
+    if (adapter.mode === "demo" || historyNeedsCheck.current) return;
+    historyNeedsCheck.current = true;
+    setHistoryChecking(true);
+    setHistoryCheckError("");
+    setPreview("");
+  }
   current.current = { offset, busy, closed };
-  function save(next: Row | null, p = pending.current) {
-    if (next)
-      sessionState.set(key, JSON.stringify({ session: next, pending: p }));
-    else sessionState.remove(key);
+  function save(next: Row) {
+    return sessionState.set(key, JSON.stringify({
+      session: next, pending_by_input: pending.current, end_pending: endPendingRef.current,
+    }));
+  }
+  function markEndPending(next: Row, value: boolean) {
+    endPendingRef.current = value;
+    visitorEpoch.current++;
+    setEndPending(value);
+    if (value) {
+      showMessages([]);
+      latest.current = null;
+      setPreview("");
+      setPhase("");
+      setSupportState("");
+      setRating(null);
+      setRatingLoaded(false);
+    }
+    return save(next);
   }
   function reset() {
+    sendController.current?.abort();
+    historyEpoch.current++;
+    runtimeEpoch.current++;
+    runningCall.current = false;
+    if (sessionRef.current && Object.keys(pending.current).length)
+      sessionState.set(`${key}.pending.${sessionRef.current.id}`, JSON.stringify(pending.current));
     sessionRef.current = null;
     setSession(null);
-    pending.current = null;
+    endPendingRef.current = false;
+    setEndPending(false);
+    pending.current = {};
     sessionState.remove(key);
     latest.current = null;
-    setMessages([]);
+    conversationVersion.current = 0;
+    historyNeedsCheck.current = false;
+    setHistoryChecking(false);
+    setHistoryCheckError("");
+    setHistoryError("");
+    showMessages([]);
+    setLoading(false);
+    setNewMessages(false);
     setClosed(false);
     setRating(null);
     setRatingLoaded(false);
     setPreview("");
+    setPhase("");
     setSupportState("");
   }
-  function fail(e: any) {
+  function fail(e: any, report = true) {
     if (["AbortError", "StaleResponse"].includes(e.name)) return;
+    if (endPendingRef.current) return;
+    if (e.resultUnknown && e.status === 404 && sessionRef.current) {
+      requireHistoryCheck();
+      if (report) setError(errorText(e));
+      return;
+    }
     if (
       [
         "visitor_authentication_required",
@@ -94,21 +159,33 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     ) {
       reset();
       if (e.code !== "visitor_authentication_required") setFatal(true);
+      setError(errorText(e));
+    } else if (report) {
+      setError(errorText(e));
     }
-    setError(errorText(e));
   }
   async function api<T = any>(path = "", options: RequestOptions = {}) {
     const requestSession = sessionRef.current;
-    const value = await adapter.request<T>(`/public/${pid}${path}`, {
+    const epoch = visitorEpoch.current;
+    const isCurrent = () => sessionRef.current === requestSession && visitorEpoch.current === epoch;
+    const ensureCurrent = () => {
+      if (!isCurrent())
+        throw Object.assign(new Error("会话已切换"), { name: "StaleResponse" });
+    };
+    const request = adapter.request<T>(`/public/${pid}${path}`, {
       ...options,
       signal: options.signal || life.current.signal,
       visitorToken: requestSession?.token,
       onHeaders: (headers) => {
         options.onHeaders?.(headers);
+        if (!isCurrent()) return;
+        const version = Number(headers.get("X-Conversation-Version")) || 0;
+        if (version < conversationVersion.current) return;
+        conversationVersion.current = version;
         const support = headers.get("X-Support-State");
-        if (sessionRef.current === requestSession && support) setSupportState(support);
+        if (support) setSupportState(support);
         const status = headers.get("X-Conversation-Status");
-        if (sessionRef.current === requestSession && (status === "open" || status === "closed")) {
+        if (status === "open" || status === "closed") {
           current.current.closed = status === "closed";
           setClosed(status === "closed");
         }
@@ -116,16 +193,18 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
       onEvent: options.onEvent
         ? (event, value) => {
             if (
-              sessionRef.current === requestSession &&
+              isCurrent() &&
               !life.current.signal.aborted
             )
               options.onEvent!(event, value);
           }
         : undefined,
     });
-    if (sessionRef.current !== requestSession)
-      throw Object.assign(new Error("会话已切换"), { name: "StaleResponse" });
-    return value;
+    try {
+      return await request;
+    } finally {
+      ensureCurrent();
+    }
   }
   useEffect(() => {
     life.current = new AbortController();
@@ -149,12 +228,13 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
           fail(e);
         }
       });
-    return () => life.current.abort();
+    return () => { life.current.abort(); sendController.current?.abort(); };
   }, [pid]);
   async function loadRating() {
     const sid = sessionRef.current?.id;
-    if (!sid) return;
+    if (!sid || endPendingRef.current) return;
     setRatingError("");
+    setRatingLoaded(false);
     try {
       const r = await api<Row | null>(`/sessions/${sid}/feedback`);
       setRating(r);
@@ -162,40 +242,45 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
       setComment(r?.comment || "");
       setRatingLoaded(true);
     } catch (e) {
-      if (!life.current.signal.aborted) setRatingError(errorText(e));
+      if (!life.current.signal.aborted && !["AbortError", "StaleResponse"].includes((e as Error).name))
+        setRatingError(errorText(e));
     }
   }
   async function runtime() {
     const sid = sessionRef.current?.id;
-    if (!sid) return;
+    if (!sid || endPendingRef.current) return;
+    const ticket = ++runtimeEpoch.current;
     try {
       const r = await api<Row | null>(`/sessions/${sid}/status`);
+      if (ticket !== runtimeEpoch.current) return;
+      runningCall.current = r?.status === "running";
       setPhase(
         r
           ? `${phases[r.phase] || r.phase}${r.error_category ? " · " + explain(r.error_category) : ""}`
           : "",
       );
     } catch (e) {
-      fail(e);
+      if (ticket === runtimeEpoch.current) fail(e);
     }
   }
   useEffect(() => {
-    if (!session || !info) return;
+    if (!session || !info || endPending) return;
     loadRating();
     runtime();
-  }, [session?.id, info]);
+  }, [session?.id, info, endPending]);
   useEffect(() => {
-    if (!session || !info) return;
+    if (!session || !info || endPending) return;
     const ctrl = new AbortController();
     const ticket = ++historyEpoch.current;
     historyInFlight.current = true;
     setLoading(true);
+    setHistoryError("");
     api<Row[]>(`/sessions/${session.id}/messages?limit=50&offset=${offset}`, {
       signal: ctrl.signal,
     })
       .then((rows) => {
-        if (ticket !== historyEpoch.current || ctrl.signal.aborted) return;
-        setMessages(rows);
+        if (ticket !== historyEpoch.current || ctrl.signal.aborted || offset !== current.current.offset) return;
+        showMessages(rows);
         if (current.current.closed) setClosed(true);
         if (!offset) {
           latest.current = rows.at(-1)?.id || null;
@@ -203,26 +288,36 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
         }
       })
       .catch((e) => {
-        if (!ctrl.signal.aborted) fail(e);
+        if (ctrl.signal.aborted || ticket !== historyEpoch.current || offset !== current.current.offset) return;
+        if (["AbortError", "StaleResponse"].includes(e.name)) return;
+        setHistoryError(errorText(e));
+        fail(e, false);
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) { historyInFlight.current = false; setLoading(false); }
+        if (!ctrl.signal.aborted && ticket === historyEpoch.current) {
+          historyInFlight.current = false;
+          setLoading(false);
+          if (historyNeedsCheck.current) wakeHistory.current();
+        }
       });
     return () => { ctrl.abort(); historyInFlight.current = false; };
-  }, [session?.id, info, offset, historyReload]);
+  }, [session?.id, info, offset, historyReload, endPending]);
   useEffect(() => {
-    if (!session || !info) return;
+    if (!session || !info || endPending) return;
+    const sid = session.id;
     let stopped = false,
       paused = false,
       failures = 0,
       timer: ReturnType<typeof setTimeout>,
       ctrl: AbortController | undefined,
-      inFlight = false;
+      inFlight = false,
+      wakeRequested = false;
     const active = () =>
       !stopped &&
       !paused &&
       !document.hidden &&
-      sessionRef.current?.id === session.id;
+      !endPendingRef.current &&
+      sessionRef.current?.id === sid;
     const schedule = (delay = 5000) => {
       clearTimeout(timer);
       if (active()) timer = setTimeout(poll, delay);
@@ -230,44 +325,61 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     async function poll() {
       if (!active() || inFlight) return;
       inFlight = true;
+      wakeRequested = false;
+      let more = false;
       const request = new AbortController();
       ctrl = request;
+      const ticket = historyEpoch.current, requestOffset = current.current.offset;
+      const currentPage = () => active() && !request.signal.aborted &&
+        ticket === historyEpoch.current && requestOffset === current.current.offset;
       try {
+        if (historyNeedsCheck.current) {
+          if (historyInFlight.current) return;
+          const displayed = messagesRef.current;
+          const ids = displayed.map((row) => row.id);
+          const anchor = latest.current;
+          if (anchor) ids.push(anchor);
+          const checked = await readHistoryByIds(ids, (query) =>
+            api<Row[]>(`/sessions/${sid}/messages?${query}`, { signal: request.signal }), currentPage);
+          if (!checked || !currentPage()) return;
+          const rows = displayed.flatMap((row) => checked.get(row.id) || []);
+          showMessages(rows);
+          if (anchor && !checked.has(anchor)) latest.current = rows.at(-1)?.id || null;
+          historyNeedsCheck.current = false;
+          setHistoryCheckError("");
+          setHistoryChecking(false);
+        }
         if (!current.current.busy && !historyInFlight.current) {
-          const anchor = latest.current,
-            ticket = historyEpoch.current;
+          const anchor = latest.current;
+          if (adapter.mode === "demo") {
+            const capturedIds = messagesRef.current.slice(-100).map((message) => message.id);
+            const checked = await api<Row[]>(`/sessions/${sid}/messages?${historyIdsQuery(capturedIds, true)}`, { signal: request.signal });
+            if (!currentPage() || current.current.busy) return;
+            showMessages(reconcileDemoHistory(messagesRef.current, checked, capturedIds));
+          }
           const rows = await api<Row[]>(
-            `/sessions/${session!.id}/messages?${anchor ? "limit=100&after=" + encodeURIComponent(anchor) : "limit=50&offset=0"}`,
+            `/sessions/${sid}/messages?${anchor ? "limit=100&after=" + encodeURIComponent(anchor) : "limit=50&offset=0"}`,
             { signal: request.signal },
           );
-          if (
-            request.signal.aborted ||
-            sessionRef.current?.id !== session!.id ||
-            ticket !== historyEpoch.current ||
-            stopped ||
-            paused ||
-            document.hidden
-          )
-            return;
+          if (!currentPage() || current.current.busy) return;
           if (rows.length) {
             latest.current = rows.at(-1)!.id;
+            more = Boolean(anchor) && rows.length === 100;
             if (current.current.offset === 0)
-              setMessages((old) =>
-                anchor
-                  ? [
-                      ...old,
-                      ...rows.filter((r) => !old.some((o) => o.id === r.id)),
-                    ]
-                  : rows,
-              );
+              showMessages(anchor ? appendHistory(messagesRef.current, rows) : rows);
             setNewMessages(current.current.offset !== 0 || !scroll.nearBottom.current);
           }
+          if (!more && (runningCall.current || rows.some((row) => row.source === "agent"))) void runtime();
         }
         if (current.current.closed) setClosed(true);
         failures = 0;
       } catch (e: any) {
-        if (!request.signal.aborted) {
-          if (
+        if (currentPage()) {
+          if (e.code === "history_cursor_unavailable") {
+            if (adapter.mode === "demo") latest.current = null;
+            else requireHistoryCheck();
+            wakeRequested = true;
+          } else if (
             [
               "visitor_authentication_required",
               "conversation_closed",
@@ -278,11 +390,15 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
           ) {
             stopped = true;
             fail(e);
-          } else failures = Math.min(4, failures + 1);
+          } else {
+            if (!e.status || e.status >= 500) requireHistoryCheck();
+            if (historyNeedsCheck.current) setHistoryCheckError(errorText(e));
+            failures = Math.min(4, failures + 1);
+          }
         }
       } finally {
         inFlight = false;
-        schedule(Math.min(60000, (current.current.closed ? 30000 : 5000) * 2 ** failures));
+        schedule(wakeRequested ? 0 : more ? 100 : Math.min(60000, (current.current.closed ? 30000 : 5000) * 2 ** failures));
       }
     }
     const hide = () => {
@@ -291,39 +407,61 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     };
     const visible = () => {
       if (document.hidden) hide();
-      else {
-        setHistoryReload((v) => v + 1);
-        schedule();
+      else reconnect();
+    };
+    const wake = () => {
+      if (!active()) return;
+      wakeRequested = true;
+      if (!inFlight) schedule(0);
+    };
+    wakeHistory.current = wake;
+    const reconnect = () => {
+      if (!active()) return;
+      if (adapter.mode !== "demo") {
+        ctrl?.abort();
+        requireHistoryCheck();
       }
+      if (!current.current.busy) {
+        setPreview("");
+        void runtime();
+      }
+      wake();
     };
     const pagehide = () => {
       paused = true;
       hide();
+      sendController.current?.abort();
+      setPreview("");
     };
     const pageshow = () => {
       paused = false;
-      setHistoryReload((v) => v + 1);
-      schedule();
+      reconnect();
     };
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("pagehide", pagehide);
     window.addEventListener("pageshow", pageshow);
+    window.addEventListener("online", reconnect);
     schedule();
     return () => {
       stopped = true;
+      wakeHistory.current = () => {};
       hide();
       document.removeEventListener("visibilitychange", visible);
       window.removeEventListener("pagehide", pagehide);
       window.removeEventListener("pageshow", pageshow);
+      window.removeEventListener("online", reconnect);
     };
-  }, [session?.id, info]);
+  }, [session?.id, info, endPending]);
   async function start() {
     if (busy || fatal) return;
     setBusy(true);
     setError("");
     try {
-      const next = await api<Row>("/sessions", { method: "POST", body: { bootstrap_token: await websiteBootstrap(pid) } });
-      pending.current = null;
+      const signal = life.current.signal;
+      const token = await websiteBootstrap(pid, signal);
+      const next = await api<Row>("/sessions", { method: "POST", body: { bootstrap_token: token }, signal });
+      if (signal.aborted) return;
+      pending.current = {};
       sessionRef.current = next;
       setSession(next);
       setContent("");
@@ -331,7 +469,7 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
       setClosed(false);
       setFeedback("");
       setPreview("");
-      save(next, null);
+      save(next);
     } catch (e) {
       fail(e);
     } finally {
@@ -339,56 +477,119 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
     }
   }
   async function end(restart = false) {
-    if (busy) return;
+    const active = sessionRef.current;
+    if (!active || current.current.busy || ratingBusy || endPendingRef.current) return;
+    current.current.busy = true;
     setBusy(true);
     setError("");
+    const persisted = markEndPending(active, true);
     try {
-      await api(`/sessions/${sessionRef.current!.id}/end`, { method: "POST" });
+      try {
+        const receipt = await api(`/sessions/${active.id}/end`, { method: "POST" });
+        if (receipt !== null) throw new Error("结束回执不完整。");
+      } catch (e: any) {
+        if (life.current.signal.aborted || sessionRef.current !== active) return;
+        if (!e.status || e.status >= 500 || e.status === 401) {
+          setError("结束结果未知，请先核对会话状态。" + (persisted ? "" : " 浏览器未能保存核对状态，请先留在本页。"));
+        } else {
+          markEndPending(active, false);
+          fail(e);
+        }
+        return;
+      }
       reset();
       setContent("");
       if (restart) {
-        const next = await api<Row>("/sessions", { method: "POST", body: { bootstrap_token: await websiteBootstrap(pid) } });
+        const signal = life.current.signal;
+        const token = await websiteBootstrap(pid, signal);
+        const next = await api<Row>("/sessions", { method: "POST", body: { bootstrap_token: token }, signal });
+        if (signal.aborted) return;
         sessionRef.current = next;
         setSession(next);
         setOffset(0);
-        save(next, null);
+        save(next);
       }
     } catch (e) {
       fail(e);
     } finally {
+      current.current.busy = false;
+      if (!life.current.signal.aborted) setBusy(false);
+    }
+  }
+  async function checkEnd() {
+    const active = sessionRef.current;
+    if (!active || !endPendingRef.current || current.current.busy) return;
+    current.current.busy = true;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ status: "active" | "ended" }>(`/sessions/${active.id}/lifecycle`);
+      if (result?.status === "ended") {
+        reset();
+        setContent("");
+        setFeedback("已核对，会话已结束。");
+      } else if (result?.status === "active") {
+        markEndPending(active, false);
+        setFeedback("当前会话仍有效，可以继续会话或再次结束。");
+      } else {
+        setError("会话状态仍无法确认，请重新核对。");
+      }
+    } catch (e) {
+      if (!life.current.signal.aborted && sessionRef.current === active)
+        setError("当前无法核对会话状态。 " + errorText(e));
+    } finally {
+      current.current.busy = false;
       if (!life.current.signal.aborted) setBusy(false);
     }
   }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy || !session || closed || !supportState || !content.trim()) return;
+    if (current.current.busy || endPendingRef.current || !session || closed || !supportState || !content.trim()) return;
+    const send = new AbortController();
+    sendController.current = send;
+    runtimeEpoch.current++;
     const submitted = content.trim();
+    current.current.busy = true;
     setBusy(true);
     setError("");
     setFeedback("");
     setPreview("");
+    let digest: string | undefined;
+    let persisted = true;
     try {
-      const identity = await requestIdentity({ content: submitted }, pending.current);
-      if (life.current.signal.aborted) return;
-      const mode = identity.key === pending.current?.key && pending.current?.mode
-        ? pending.current.mode
-        : ["waiting", "human"].includes(supportState) ? "human" : "ai";
+      const identity = await requestIdentity({ content: submitted });
+      if (send.signal.aborted || sessionRef.current !== session) return;
+      digest = identity.digest;
+      const previous = pending.current[digest];
+      const mode = previous?.mode || (["waiting", "human"].includes(supportState) ? "human" : "ai");
       const manual = mode === "human";
-      pending.current = { ...identity, mode };
-      save(session);
+      const requestKey = previous?.key || identity.key;
+      pending.current[digest] = { key: requestKey, mode };
+      persisted = save(session);
       const result = await api<any>(`/sessions/${session.id}/${manual ? "messages" : "turns/stream"}`, {
         method: "POST",
-        body: { content: submitted, idempotency_key: pending.current.key },
+        body: { content: submitted, idempotency_key: requestKey },
+        signal: send.signal,
         onEvent: manual ? undefined : (event, value) => {
+          if (send.signal.aborted) return;
           if (event === "stage") setPhase(phases[value.phase] || value.phase);
           if (event === "delta") setPreview((old) => old + value.text);
           if (event === "discard") setPreview("");
         },
       });
+      if (send.signal.aborted || sessionRef.current !== session) return;
+      if (
+        (manual && result?.status !== "received") ||
+        !["running", "received", "failed", "answered", "unresolved"].includes(result?.status) ||
+        (result.status === "received" && typeof result.message_id !== "string") ||
+        (result.status === "failed" && result.result_unknown === true)
+      )
+        throw new Error("发送回执不完整。已保留原请求标识。");
       if (result.status !== "running") {
-        pending.current = null;
-        save(session, null);
-        setContent((old) => (old.trim() === submitted ? "" : old));
+        delete pending.current[digest];
+        save(session);
+        if (result.status !== "failed")
+          setContent((old) => (old.trim() === submitted ? "" : old));
         setPreview("");
       }
       setFeedback(
@@ -402,34 +603,47 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
                 ? "资料不足以确认，请补充问题或联系企业。"
                 : "已收到客服回复。",
       );
-      if (offset === 0) setHistoryReload((v) => v + 1);
-      else setNewMessages(true);
       if (result.status === "received") setPhase("等待人工客服回复");
       else await runtime();
     } catch (e: any) {
-      if (["human_handling_active", "human_handling_required"].includes(e.code)) {
-        pending.current = null;
-        save(session, null);
+      if (send.signal.aborted || sessionRef.current !== session) return;
+      if (e.resultUnknown || !e.status || e.status >= 500 || ["delivery_changed", "evidence_changed"].includes(e.code)) requireHistoryCheck();
+      if (digest && e.resultUnknown !== true && ["human_handling_active", "human_handling_required"].includes(e.code)) {
+        // The server confirmed the old route did not accept the request.
+        pending.current[digest] = { key: pending.current[digest].key };
+        save(session);
       }
       fail(e);
-      setHistoryReload((v) => v + 1);
+      if (sessionRef.current === session) {
+        if (!persisted) setError(errorText(e) + " 浏览器未能持久保存请求标识，刷新前请先核对消息。");
+        void runtime();
+      }
     } finally {
-      if (!life.current.signal.aborted) setBusy(false);
+      if (sendController.current === send) sendController.current = null;
+      if (!life.current.signal.aborted) {
+        current.current.busy = false;
+        setBusy(false);
+        if (sessionRef.current === session) wakeHistory.current();
+      }
     }
   }
   async function rate(e: React.FormEvent) {
     e.preventDefault();
-    if (ratingBusy || !session) return;
+    if (ratingBusy || current.current.busy || endPendingRef.current || !session) return;
     setRatingBusy(true);
     setRatingError("");
     try {
-      await api(`/sessions/${session.id}/feedback`, {
+      const saved = await api<Row>(`/sessions/${session.id}/feedback`, {
         method: "POST",
         body: { rating: ratingValue, comment: comment.trim() || null },
       });
-      await loadRating();
-    } catch (e) {
-      setRatingError(errorText(e));
+      if (!["satisfied", "dissatisfied"].includes(saved?.rating))
+        throw new Error("评价回执不完整。");
+      setRating(saved);
+    } catch (e: any) {
+      if (life.current.signal.aborted || sessionRef.current !== session || endPendingRef.current) return;
+      setRatingLoaded(false);
+      setRatingError(!e.status || e.status >= 500 ? "评价结果可能已保存。请先核对当前评价。" : errorText(e));
     } finally {
       if (!life.current.signal.aborted) setRatingBusy(false);
     }
@@ -463,6 +677,7 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
         </section>
       ) : !session ? (
         <section className="panel">
+          {feedback && <p role="status">{feedback}</p>}
           <p>
             开始后会创建独立访客会话。令牌仅保存在当前浏览器标签页，有效期由企业入口设置。
           </p>
@@ -474,6 +689,20 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
           >
             {busy ? "正在创建…" : "开始会话"}
           </Button>
+        </section>
+      ) : endPending ? (
+        <section className="panel">
+          <h2>核对会话是否结束</h2>
+          <p>核对需要原访客凭证及当前网站授权。</p>
+          <div className="actions">
+            <Button variant="primary" isDisabled={busy} onPress={checkEnd}>核对会话状态</Button>
+            <Button variant="secondary" isDisabled={busy} onPress={() => {
+              reset();
+              setContent("");
+              setError("");
+              setFeedback("已退出本页会话，服务端结束状态未确认。");
+            }}>返回入口</Button>
+          </div>
         </section>
       ) : (
         <>
@@ -493,16 +722,20 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
             </Button>
             <Button
               variant="secondary"
-              isDisabled={busy}
+              isDisabled={busy || ratingBusy}
               onPress={() => end(true)}
             >
               重新开始
             </Button>
-            <Button variant="secondary" isDisabled={busy} onPress={() => end()}>
+            <Button variant="secondary" isDisabled={busy || ratingBusy} onPress={() => end()}>
               结束会话
             </Button>
           </div>
-          {loading && !messages.length ? (
+          {historyChecking ? (
+            <p role="status">{historyCheckError || "正在重新核验历史消息…"} {historyCheckError && <Button variant="secondary" onPress={() => wakeHistory.current()}>重试核验</Button>}</p>
+          ) : historyError ? (
+            <p role="alert" className="error">{historyError} <Button variant="secondary" onPress={() => setHistoryReload((v) => v + 1)}>重试消息</Button></p>
+          ) : loading ? (
             <p>正在加载消息…</p>
           ) : (
             <div className="thread" ref={scroll.thread} onScroll={scroll.onScroll} role="log" aria-label="会话消息">
@@ -561,7 +794,7 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
               </Button>
             </div>
           </form>
-          {preview && (
+          {!historyChecking && preview && (
             <article className="message assistant" aria-live="polite">
               {preview}
             </article>
@@ -573,7 +806,7 @@ function Visitor({ publicationId: pid }: { publicationId: string }) {
               <p className="error">
                 {ratingError}
                 <Button variant="secondary" onPress={loadRating}>
-                  重试加载评价
+                  核对当前评价
                 </Button>
               </p>
             ) : !ratingLoaded ? (

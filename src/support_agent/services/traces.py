@@ -50,15 +50,23 @@ AUDIT_ACTIONS = {
 }
 
 
-def get_trace(db, context, conversation_id, call_id, request):
+def authorized_call(db, context, conversation_id, call_id):
     if context.public_session_id is not None or context.user_id is None:
         raise forbidden()
     get_owned(db, Conversation, context, conversation_id)
     call = get_owned(db, ModelCall, context, call_id)
     if call.conversation_id != conversation_id:
         raise missing()
-    if context.role != "admin" and call.created_by != context.user_id:
+    # A visitor call uses the publication owner's ID for its foreign keys.
+    if context.role != "admin" and (
+        call.visitor_session_id is not None or call.created_by != context.user_id
+    ):
         raise forbidden()
+    return call
+
+
+def get_trace(db, context, conversation_id, call_id, request):
+    call = authorized_call(db, context, conversation_id, call_id)
     now = datetime.now(UTC)
     lease_expired = call.status == "running" and call.lease_expires_at <= now
     rows = list(

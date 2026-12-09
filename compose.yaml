@@ -41,6 +41,9 @@ services:
     image: kefuagent:local
     build: .
     profiles: ["worker"]
+    # The profile enables only reminders and memory expiry by default.
+    # Product jobs require an explicit command override with --product-jobs.
+    # App readiness does not report this process or its batch outcomes.
     command: ["python", "-m", "support_agent.worker", "--interval", "30"]
     env_file: .env.compose
     environment:

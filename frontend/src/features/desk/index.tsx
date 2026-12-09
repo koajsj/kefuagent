@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Button, Input, Label, TextArea, TextField } from "@heroui/react";
 import { useApp } from "../../app/context";
@@ -14,12 +14,13 @@ const priorities: Record<string, string> = { low: "低", normal: "普通", high:
 const stamp = (value: string | null) => value ? new Date(value).toLocaleString() : "未设置";
 const localMinute = (value: string | null) => value ? new Date(new Date(value).getTime() - new Date(value).getTimezoneOffset() * 60000).toISOString().slice(0,16) : "";
 
-function Notifications({ open }: { open: (ticket: Row) => void }) {
+function Notifications({ startOpen, disabled }: { startOpen: () => (ticket: Row) => void; disabled: boolean }) {
   const { api, tenant } = useApp();
   const [offset, setOffset] = useState(0), [unread, setUnread] = useState(true);
   const [busy, setBusy] = useState(false), [error, setError] = useState<unknown>();
   const rows = useResource<Row[]>((signal) => api.request(`/staff-notifications?limit=10&offset=${offset}&unread=${unread}`, { signal }), [api, tenant, offset, unread]);
   async function view(row: Row) {
+    const open = startOpen();
     setBusy(true); setError(undefined);
     try {
       const ticket = await api.request<Row>(`/tickets/${row.ticket_id}`);
@@ -30,7 +31,7 @@ function Notifications({ open }: { open: (ticket: Row) => void }) {
   return <Panel title="我的工单提醒">
     <div className="actions"><label><input type="checkbox" checked={unread} onChange={(e) => { setUnread(e.target.checked); setOffset(0); }} />仅未读</label><Button variant="secondary" onPress={rows.reload}>刷新提醒</Button></div>
     <ErrorNotice error={rows.error || error} retry={rows.reload} />
-    {rows.loading ? <Loading /> : !rows.error && <DataTable columns={["提醒", "时间", "操作"]} rows={(rows.data || []).map((row) => [row.kind === "ticket_overdue" ? "工单已超过目标期限" : "Agent 工单通知", stamp(row.created_at), <Button variant="secondary" isDisabled={busy} onPress={() => void view(row)}>查看并标记已读</Button>])} />}
+    {rows.loading ? <Loading /> : !rows.error && <DataTable columns={["提醒", "时间", "操作"]} rows={(rows.data || []).map((row) => [row.kind === "ticket_overdue" ? "工单已超过目标期限" : "Agent 工单通知", stamp(row.created_at), <Button variant="secondary" isDisabled={busy || disabled} onPress={() => void view(row)}>查看并标记已读</Button>])} />}
     <Pager offset={offset} count={rows.data?.length || 0} size={10} onChange={setOffset} />
     <small>超时提醒由可选 Worker 生成；这里显示已持久化的站内提醒。</small>
   </Panel>;
@@ -45,20 +46,23 @@ export function ServiceDesk({ page }: { page: "customers" | "tickets" }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState<unknown>();
   const [key, setKey] = useState(() => crypto.randomUUID());
   const [opening, setOpening] = useState(false);
+  const selection = useRef(0);
   useEffect(() => {
     const id = isCustomer ? location.state?.customerId : location.state?.ticketId;
-    if (!id) return;
+    const generation = ++selection.current;
+    if (!id) { setOpening(false); return; }
     const controller = new AbortController();
     setOpening(true); setError(undefined);
     api.request<Row>(`/${page}/${encodeURIComponent(id)}`, { signal: controller.signal }).then((row) => {
-      if (!controller.signal.aborted) { setSelected(row); setCreating(false); }
-    }, (e) => { if (!controller.signal.aborted) setError(e); }).finally(() => { if (!controller.signal.aborted) setOpening(false); });
+      if (!controller.signal.aborted && generation === selection.current) { setSelected(row); setCreating(false); }
+    }, (e) => { if (!controller.signal.aborted && generation === selection.current) setError(e); }).finally(() => { if (!controller.signal.aborted) setOpening(false); });
     return () => controller.abort();
   }, [api, tenant, page, isCustomer, location.key]);
   const rows = useResource<Row[]>((signal) => api.request(`/${page}?limit=25&offset=${offset}${filter ? `&${isCustomer ? "q" : "status"}=${encodeURIComponent(filter)}` : ""}`, { signal }), [api, tenant, page, offset, filter]);
   const events = useResource<Row[]>((signal) => selected ? api.request(isCustomer ? `/customers/${selected.id}/conversations?limit=100` : `/tickets/${selected.id}/events?limit=100`, { signal }) : Promise.resolve([]), [api, tenant, selected?.id, selected?.version]);
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const generation = ++selection.current;
     const form = new FormData(event.currentTarget);
     const values = Object.fromEntries(form.entries());
     setBusy(true); setError(undefined);
@@ -80,17 +84,21 @@ export function ServiceDesk({ page }: { page: "customers" | "tickets" }) {
           due_at: values.due_at ? new Date(String(values.due_at)).toISOString() : null };
       }
       const result = await api.request<Row>(`/${page}${selected && !creating ? `/${selected.id}` : ""}`, { method: selected && !creating ? "PATCH" : "POST", body });
-      setSelected(result); setCreating(false); setKey(crypto.randomUUID()); rows.reload();
+      if (generation === selection.current) { setSelected(result); setCreating(false); }
+      setKey(crypto.randomUUID()); rows.reload();
       notify("已保存。原请求标识仅在成功后更新。请勿用新标识重试未知结果。");
-    } catch (e) { setError(e); } finally { setBusy(false); }
+    } catch (e) { if (generation === selection.current) setError(e); } finally { setBusy(false); }
   }
   const editable = creating || (selected && (role === "admin" || (!isCustomer && selected.assignee_id === user.id)));
   return <>
     <PageHeader title={isCustomer ? "客户" : "工单"} description={isCustomer ? "客户由客服明确登记并关联会话；不根据 IP 或访客令牌合并身份。" : "跟进、分配和解决客户问题，保留工单状态与操作历史。"}
-      actions={<Button isDisabled={busy || opening} onPress={() => { setSelected(null); setCreating(true); setError(undefined); }}>创建{isCustomer ? "客户" : "工单"}</Button>} />
+      actions={<Button isDisabled={busy || opening} onPress={() => { selection.current++; setSelected(null); setCreating(true); setError(undefined); }}>创建{isCustomer ? "客户" : "工单"}</Button>} />
     <ErrorNotice error={error} />
     {opening && <Loading />}
-    {!isCustomer && <Notifications open={(ticket) => { setSelected(ticket); setCreating(false); setError(undefined); }} />}
+    {!isCustomer && <Notifications disabled={busy} startOpen={() => {
+      const generation = ++selection.current;
+      return (ticket) => { if (generation === selection.current) { setSelected(ticket); setCreating(false); setError(undefined); } };
+    }} />}
     <div className="desk-filters">
       <Field label={isCustomer ? "按客户名称查询" : "处理状态"}>
         {isCustomer ? <input value={filter} maxLength={120} onChange={(e) => { setFilter(e.target.value); setOffset(0); }} /> : <select value={filter} onChange={(e) => { setFilter(e.target.value); setOffset(0); }}><option value="">全部</option>{Object.entries(states).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>}
@@ -103,7 +111,7 @@ export function ServiceDesk({ page }: { page: "customers" | "tickets" }) {
         isCustomer ? row.email || row.phone || "未填写" : states[row.status],
         isCustomer ? row.tags.join(" · ") || "无标签" : priorities[row.priority],
         isCustomer ? <Status value={row.status} /> : <span className={row.due_at && new Date(row.due_at).getTime() < Date.now() && ["open", "in_progress"].includes(row.status) ? "warning" : ""}>{stamp(row.due_at)}</span>,
-        <Button variant="secondary" isDisabled={busy || opening} onPress={() => { setSelected(row); setCreating(false); setError(undefined); }}>查看</Button>])} />}
+        <Button variant="secondary" isDisabled={busy || opening} onPress={() => { selection.current++; setSelected(row); setCreating(false); setError(undefined); }}>查看</Button>])} />}
     <Pager offset={offset} count={rows.data?.length || 0} size={25} onChange={setOffset} />
     {(creating || selected) && <div className="desk-detail-grid"><Panel title={creating ? `创建${isCustomer ? "客户" : "工单"}` : `${isCustomer ? selected?.name : selected?.title} · v${selected?.version}`}>
       <form key={`${page}-${creating ? key : `${selected?.id}-${selected?.version}`}`} onSubmit={save}>
@@ -127,14 +135,14 @@ export function ServiceDesk({ page }: { page: "customers" | "tickets" }) {
           <TextField name="due_at" isDisabled={!editable || busy} defaultValue={localMinute(selected?.due_at)}><Label>目标期限（本机时区，非工作日历 SLA）</Label><Input type="datetime-local" /></TextField>
           {!creating && <TextField name="note" isDisabled={!editable || busy}><Label>处理意见</Label><TextArea maxLength={1000} /></TextField>}
         </>}
-        <div className="actions"><Button type="submit" isDisabled={!editable || busy} isPending={busy}>保存</Button><Button variant="secondary" isDisabled={busy} onPress={() => { setCreating(false); setSelected(null); }}>关闭</Button></div>
+        <div className="actions"><Button type="submit" isDisabled={!editable || busy} isPending={busy}>保存</Button><Button variant="secondary" isDisabled={busy} onPress={() => { selection.current++; setCreating(false); setSelected(null); }}>关闭</Button></div>
       </form>
     </Panel><Panel title={isCustomer ? "人工关联的会话" : "操作历史"}>
       <ErrorNotice error={events.error} retry={events.reload} />
       {events.loading ? <Loading /> : events.data?.length ? events.data.map((event) => isCustomer ? <p key={event.conversation_id}><Link to="/chat" state={{ conversationId: event.conversation_id }}>{event.conversation_id}</Link> · {stamp(event.linked_at)}</p> : <article className="desk-event" key={event.id}><strong>{event.action}</strong><small>{stamp(event.created_at)} · {event.actor_id || "系统"}</small><p>{event.details.note || ""}</p>{event.details.changes && Object.entries(event.details.changes).map(([field, value]) => <p key={field}>{field}：{String((value as Row).before ?? "空")} → {String((value as Row).after ?? "空")}</p>)}</article>) : !events.error && <Empty>{creating ? "保存后显示关联记录。" : "没有关联记录。"}</Empty>}
       {events.data?.length === 100 && <p>仅展示最近 100 条；完整记录保留在服务端分页接口。</p>}
     </Panel></div>}
-    {isCustomer && selected && !creating && <CustomerMemory key={selected.id} customer={selected} changed={(row) => { setSelected(row); rows.reload(); }} />}
+    {isCustomer && selected && !creating && <CustomerMemory key={selected.id} customer={selected} changed={(row) => { setSelected((current) => current?.id === row.id && row.version >= current.version ? row : current); rows.reload(); }} />}
     {isCustomer && selected && !creating && <CustomerExports key={`export-${selected.id}`} customerId={selected.id} />}
     {isCustomer && selected && !creating && <CustomerActivity key={`activity-${selected.id}`} customer={selected} />}
   </>;

@@ -26,32 +26,41 @@ def ticket_view(row):
     }
 
 
-def lookup(db, context, call, key, arguments):
+def lookup(db, context, call, key, arguments, *, reviewing=False, nowait=False):
     desk.staff(context)
     if key == "customer_lookup":
-        row = desk.conversation_customer(db, context, call.conversation_id)
+        row = desk.conversation_customer(
+            db, context, call.conversation_id, read_lock=reviewing, nowait=nowait
+        )
         return {
             "found": row is not None,
             "customer_id": str(row.id) if row else "",
             "name": row.name if row else "",
             "version": row.version if row else 0,
         }
-    rows = desk.tickets(db, context, 5, 0, conversation_id=call.conversation_id)
+    rows = desk.tickets(db, context, 5, 0, conversation_id=call.conversation_id, refresh=reviewing)
     return {"tickets": [ticket_view(row) for row in rows]}
 
 
-def still_current(db, context, call, key, result):
+def still_current(db, context, call, key, result, *, nowait=False):
     if context.public_session_id is not None:
         return False
     if key in READ_KEYS:
-        return lookup(db, context, call, key, {}) == result
+        # Creation and updates both hold a conversation write lock. Locking
+        # only the returned ticket rows would miss new or reordered results.
+        get_owned(db, Conversation, context, call.conversation_id, read_lock=True, nowait=nowait)
+        return lookup(db, context, call, key, {}, reviewing=True, nowait=nowait) == result
     if key in {"ticket_create", "ticket_update", "notification"}:
-        row = get_owned(db, Ticket, context, UUID(result["ticket_id"]), lock=True)
+        row = get_owned(
+            db, Ticket, context, UUID(result["ticket_id"]), read_lock=True, nowait=nowait
+        )
         return (
             row.conversation_id == call.conversation_id and row.version == result["ticket_version"]
         )
     if key == "human_handoff":
-        row = get_owned(db, Conversation, context, call.conversation_id, lock=True)
+        row = get_owned(
+            db, Conversation, context, call.conversation_id, read_lock=True, nowait=nowait
+        )
         return row.support_state in {"waiting", "human"}
     return False
 

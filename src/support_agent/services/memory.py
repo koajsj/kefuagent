@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
+from uuid import UUID
 
 from pydantic import Field, ValidationError
 from sqlalchemy import select, tuple_
@@ -55,9 +56,10 @@ _SECRET = re.compile(
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"
     r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b"
     r"|\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*"
+    r"|\bauthorization[\"']?\s*:\s*[\"']?(?:Basic|Visitor)\s+[A-Za-z0-9._~+/-]{8,}=*"
     r"|\b(?:postgres(?:ql)?(?:\+psycopg)?|mysql|mongodb(?:\+srv)?|redis|amqps?)://[^\s/:@]+:[^\s/@]+@"
-    r"|(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|password|passwd|secret|token|密码|口令|密钥|令牌)"
-    r"\s*[:=：]\s*[\"']?[^\s\"';,，。]{6,}",
+    r"|(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|support_session|password|passwd|secret|token|密码|口令|密钥|令牌)"
+    r"[\"']?\s*[:=：]\s*[\"']?[^\s\"';,，。]{6,}",
     re.IGNORECASE,
 )
 
@@ -69,7 +71,20 @@ def sensitive(text):
 def safe_previous(db, context, cid, row):
     if row is None:
         return [], {}
-    items = json.loads(row.content)
+    try:
+        stored = json.loads(row.content)
+    except (ValueError, RecursionError):
+        return [], {}
+    if not isinstance(stored, list) or len(stored) > 12:
+        return [], {}
+    items = []
+    for item in stored:
+        try:
+            quote = MemoryQuote.model_validate(item, extra="ignore")
+            source_id = str(UUID(quote.message_id))
+        except (ValidationError, ValueError):
+            continue
+        items.append(quote.model_dump() | {"message_id": source_id})
     ids = {item["message_id"] for item in items}
     originals = (
         db.scalars(
@@ -102,7 +117,10 @@ def safe_previous(db, context, cid, row):
             sources[item["message_id"]].find(item["quote"]),
         )
     )
-    return items, sources
+    unique = {}
+    for item in items:
+        unique.setdefault((item["message_id"], item["quote"]), item)
+    return list(unique.values()), sources
 
 
 def payload(db, context, cid):

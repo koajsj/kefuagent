@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse
 
 from support_agent.errors import AppError
@@ -92,6 +93,22 @@ class IngressMiddleware:
         state["request_id"] = uuid4()
         trace = request_id_context.set(str(state["request_id"]))
         try:
+            if scope["app"].state.shutting_down:
+                response = JSONResponse(
+                    {
+                        "error": {
+                            "code": "service_unavailable",
+                            "message": "Service is shutting down; retry later",
+                        },
+                        "request_id": str(state["request_id"]),
+                    },
+                    status_code=503,
+                    headers={
+                        "X-Request-ID": str(state["request_id"]),
+                        "Cache-Control": "no-store",
+                    },
+                )
+                return await response(scope, receive, send)
             path = scope.get("path", "")
             if (
                 not self.settings.http_limits_enabled
@@ -124,99 +141,100 @@ class IngressMiddleware:
             else "all"
         )
         secret = self.settings.http_rate_key or self.settings.public_rate_key
-        try:
+
+        async def reserve():
             if secret is None:
                 raise AppError(503, "http_rate_key_unavailable", "Configure ingress rate key")
-            admission = asyncio.create_task(
-                asyncio.to_thread(
-                    acquire,
-                    self.sessions,
-                    secret.get_secret_value(),
-                    (scope.get("client") or ("unknown",))[0],
-                    category,
-                    self.settings,
-                    stream,
-                )
+            return await asyncio.to_thread(
+                acquire,
+                self.sessions,
+                secret.get_secret_value(),
+                (scope.get("client") or ("unknown",))[0],
+                category,
+                self.settings,
+                stream,
             )
-            try:
-                token, keys = await asyncio.shield(admission)
-            except asyncio.CancelledError:
 
-                async def reclaim():
-                    try:
-                        late_token, late_keys = await admission
-                        await asyncio.to_thread(release, self.sessions, late_token, late_keys)
-                    except Exception:
-                        logger.warning(
-                            json.dumps(
-                                {
-                                    "event": "ingress_release_unknown",
-                                    "request_id": str(state["request_id"]),
-                                }
-                            )
-                        )
+        admission = asyncio.create_task(reserve())
+        request_done = asyncio.Event()
 
-                cleanup = asyncio.create_task(reclaim())
-                self.pending.add(cleanup)
-                cleanup.add_done_callback(self.pending.discard)
-                raise
-        except Exception as exc:
-            code, status = (
-                (exc.code, exc.status)
-                if isinstance(exc, AppError)
-                else ("ingress_unavailable", 503)
-            )
-            logger.warning(
-                json.dumps(
-                    {
-                        "event": "ingress_denied",
-                        "request_id": str(state["request_id"]),
-                        "category": category,
-                        "code": code,
-                        "status": status,
-                    }
-                )
-            )
-            response = JSONResponse(
-                {
-                    "error": {
-                        "code": code,
-                        "message": "Request admission unavailable; retry later",
-                    },
-                    "request_id": str(state["request_id"]),
-                },
-                status_code=status,
-                headers={
-                    "X-Request-ID": str(state["request_id"]),
-                    "Cache-Control": "no-store",
-                    "Retry-After": "60",
-                },
-            )
-            return await response(scope, receive, send)
-        started = time.monotonic()
-        try:
-            if stream:
-                # Shorter than the durable slot lease; disconnect cannot cancel the model worker.
-                async with asyncio.timeout(150):
-                    await self.app(scope, receive, send)
-            else:
-                await self.app(scope, receive, send)
-        finally:
+        async def release_admission():
             try:
-                await asyncio.shield(asyncio.to_thread(release, self.sessions, token, keys))
+                token, keys = await admission
             except Exception:
+                # The request handles the admission error. An unconfirmed lease expires.
+                return
+            if not keys:
+                return
+            await request_done.wait()
+            try:
+                await asyncio.to_thread(release, self.sessions, token, keys)
+            except SQLAlchemyError:
                 logger.warning(
                     json.dumps(
                         {"event": "ingress_release_unknown", "request_id": str(state["request_id"])}
                     )
                 )
-            if stream:
-                logger.info(
+
+        # Register ownership before waiting for admission, including late acquisition.
+        cleanup = asyncio.create_task(release_admission())
+        self.pending.add(cleanup)
+        cleanup.add_done_callback(self.pending.discard)
+        try:
+            try:
+                await asyncio.shield(admission)
+            except Exception as exc:
+                code, status = (
+                    (exc.code, exc.status)
+                    if isinstance(exc, AppError)
+                    else ("ingress_unavailable", 503)
+                )
+                logger.warning(
                     json.dumps(
                         {
-                            "event": "sse_closed",
+                            "event": "ingress_denied",
                             "request_id": str(state["request_id"]),
-                            "elapsed_ms": round((time.monotonic() - started) * 1000),
+                            "category": category,
+                            "code": code,
+                            "status": status,
                         }
                     )
                 )
+                response = JSONResponse(
+                    {
+                        "error": {
+                            "code": code,
+                            "message": "Request admission unavailable; retry later",
+                        },
+                        "request_id": str(state["request_id"]),
+                    },
+                    status_code=status,
+                    headers={
+                        "X-Request-ID": str(state["request_id"]),
+                        "Cache-Control": "no-store",
+                        "Retry-After": "60",
+                    },
+                )
+                return await response(scope, receive, send)
+            started = time.monotonic()
+            try:
+                if stream:
+                    # Shorter than the durable slot lease; disconnect cannot cancel the model worker.
+                    async with asyncio.timeout(150):
+                        await self.app(scope, receive, send)
+                else:
+                    await self.app(scope, receive, send)
+            finally:
+                if stream:
+                    logger.info(
+                        json.dumps(
+                            {
+                                "event": "sse_closed",
+                                "request_id": str(state["request_id"]),
+                                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                            }
+                        )
+                    )
+        finally:
+            request_done.set()
+            await asyncio.shield(cleanup)

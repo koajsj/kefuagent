@@ -6,7 +6,7 @@ from uuid import uuid4
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 
-from support_agent.dependencies import locked_staff_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError, forbidden
 from support_agent.maintenance import confirmation
 from support_agent.models import (
@@ -169,10 +169,10 @@ def link_customer(db, context, conversation_id, data, request):
     }
 
 
-def conversation_customer(db, context, cid):
+def conversation_customer(db, context, cid, *, read_lock=False, nowait=False):
     staff(context)
     get_owned(db, Conversation, context, cid)
-    return db.scalar(
+    stmt = (
         select(Customer)
         .join(
             ConversationCustomer,
@@ -184,6 +184,11 @@ def conversation_customer(db, context, cid):
             ConversationCustomer.conversation_id == cid,
         )
     )
+    if read_lock:
+        stmt = stmt.with_for_update(of=Customer, read=True, nowait=nowait).execution_options(
+            populate_existing=True
+        )
+    return db.scalar(stmt)
 
 
 def ticket_event(db, context, ticket, action, details):
@@ -268,7 +273,13 @@ def create_ticket(db, context, data, request):
 def update_ticket(db, context, tid, data, request):
     context = locked_staff_context(db, context, request)
     staff(context)
+    snapshot = get_owned(db, Ticket, context, tid)
+    if snapshot.conversation_id is not None:
+        # Ticket links are immutable. Protect every change to the ordered
+        # conversation ticket set, even when this ticket was not in its top five.
+        get_owned(db, Conversation, context, snapshot.conversation_id, lock=True)
     row = get_owned(db, Ticket, context, tid, lock=True)
+    context = resume_context(db, context, request)
     if context.role != "admin" and row.assignee_id != context.user_id:
         raise forbidden()
     operations.check_version(row, data.expected_version)
@@ -331,6 +342,7 @@ def tickets(
     customer_id=None,
     conversation_id=None,
     overdue=False,
+    refresh=False,
 ):
     staff(context)
     query = select(Ticket).where(Ticket.tenant_id == context.tenant_id)
@@ -344,6 +356,8 @@ def tickets(
         query = query.where(Ticket.conversation_id == conversation_id)
     if overdue:
         query = query.where(Ticket.status.in_(["open", "in_progress"]), Ticket.due_at < func.now())
+    if refresh:
+        query = query.execution_options(populate_existing=True)
     return db.scalars(
         query.order_by(Ticket.updated_at.desc(), Ticket.id).limit(limit).offset(offset)
     ).all()

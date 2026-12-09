@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpcore
 
-LIMIT = 5 * 1024 * 1024
+from support_agent.storage import MAX_OBJECT_BYTES
 
 
 class S3DocumentStorage:
@@ -82,14 +82,14 @@ class S3DocumentStorage:
                     result = bytearray()
                     for part in response.iter_stream():
                         result.extend(part)
-                        if len(result) > LIMIT or time.monotonic() > deadline:
+                        if len(result) > MAX_OBJECT_BYTES or time.monotonic() > deadline:
                             raise OSError("Private object transfer limit exceeded")
                     return bytes(result)
         except (httpcore.TimeoutException, httpcore.NetworkError, httpcore.ProtocolError):
             raise OSError("Private object storage unavailable") from None
 
     def write(self, tenant_id, document_id, content):
-        if not content or len(content) > LIMIT:
+        if not content or len(content) > MAX_OBJECT_BYTES:
             raise OSError("Private object size exceeded")
         if self._request("PUT", tenant_id, document_id, content, exclusive=True) is None:
             if self.read(tenant_id, document_id) != content:

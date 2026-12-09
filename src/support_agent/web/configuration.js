@@ -528,6 +528,7 @@ export async function knowledgePage(ctx) {
                         guard(ctx, async () => {
                           const updated = await ctx.api(`/documents/${d.id}/reprocess`, {
                             method: "POST",
+                            body: { expected_generation: d.generation, expected_updated_at: d.updated_at },
                           });
                           ctx.notify(documentNotice(updated));
                           await open(base, offset);
@@ -536,19 +537,13 @@ export async function knowledgePage(ctx) {
                     : null,
                   admin(ctx)
                     ? button(
-                        "删除",
+                        "删除影响",
                         () =>
                           guard(ctx, async () => {
-                            if (
-                              !confirm(
-                                `删除 ${d.filename}？删除后立即停止检索。`,
-                              )
-                            )
-                              return;
-                            await ctx.api(`/documents/${d.id}`, {
+                            const preview = await ctx.api(`/documents/${d.id}?preview=true`, {
                               method: "DELETE",
                             });
-                            await open(base, offset);
+                            results.replaceChildren(panel("文档删除影响", message("物理清理已阻断。"), json(preview)));
                           }),
                         "danger",
                       )
@@ -610,11 +605,11 @@ export async function knowledgePage(ctx) {
             status(b.status),
             actions(
               b.status === "deleting"
-                ? message("正在清理，资料操作已停用。")
+                ? message("资料操作已停用，物理清理已阻断。")
                 : button("查看资料", () => guard(ctx, () => open(b))),
               admin(ctx)
                 ? button(
-                    b.status === "deleting" ? "继续清理" : "删除知识库",
+                    "删除影响",
                     (event) =>
                       guard(ctx, async () => {
                         const control = event.currentTarget;
@@ -624,31 +619,7 @@ export async function knowledgePage(ctx) {
                             `/knowledge-bases/${b.id}?preview=true`,
                             { method: "DELETE" },
                           );
-                          if (
-                            !confirm(
-                              `确认删除整个知识库及其文档？现有引用将失效。剩余 ${preview.remaining} 个文档，本次最多清理 ${preview.batch_size} 个。`,
-                            )
-                          )
-                            return;
-                          let progress;
-                          try {
-                            progress = await ctx.api(`/knowledge-bases/${b.id}`, {
-                              method: "DELETE",
-                            });
-                          } catch (e) {
-                            if (e.status === 503) {
-                              ctx.notify("清理未完成，请稍后继续清理：" + e.message);
-                              await ctx.refresh();
-                              return;
-                            }
-                            throw e;
-                          }
-                          ctx.notify(
-                            progress
-                              ? `本次已清理 ${progress.deleted} 个文档，剩余 ${progress.remaining} 个。请继续清理。`
-                              : "知识库已删除。",
-                          );
-                          await ctx.refresh();
+                          details.replaceChildren(panel("知识库删除影响", message("物理清理已阻断。"), json(preview)));
                         } finally {
                           control.disabled = false;
                         }

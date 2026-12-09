@@ -8,8 +8,8 @@ from support_agent.errors import AppError
 from support_agent.models import ModelCall
 
 
-def scope_usage(db, context, call, field=None):
-    now = datetime.now(UTC)
+def scope_usage(db, context, call, field=None, *, now=None):
+    now = now or datetime.now(UTC)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     unsettled = (ModelCall.status == "running") | (
         (ModelCall.reserved_tokens > 0)
@@ -26,7 +26,7 @@ def scope_usage(db, context, call, field=None):
             ModelCall.created_at
             >= min(
                 now - timedelta(minutes=1),
-                now.replace(hour=0, minute=0, second=0, microsecond=0),
+                today,
             ),
             unsettled,
         ),
@@ -62,6 +62,7 @@ def admit(db, context, call, request, runtime, *, offline=False):
     )
     # Each paid dispatch reserves its own reviewed bound at the gateway, including
     # embedding/reranking/fallback. A guessed fixed number of steps is insufficient.
+    now = datetime.now(UTC)
     call.reserved_tokens = 0
     if context.public_session_id is not None:
         from support_agent.models import VisitorSession
@@ -74,7 +75,7 @@ def admit(db, context, call, request, runtime, *, offline=False):
                 ModelCall.tenant_id == context.tenant_id,
                 ModelCall.visitor_session_id == context.public_session_id,
                 ModelCall.id != call.id,
-                ModelCall.created_at >= datetime.now(UTC) - timedelta(minutes=1),
+                ModelCall.created_at >= now - timedelta(minutes=1),
             )
         )
         if visitor.turn_count >= 30 or count >= 6:
@@ -84,7 +85,7 @@ def admit(db, context, call, request, runtime, *, offline=False):
     for scope, field in [("tenant", None), ("user", "created_by"), ("agent", "agent_config_id")]:
         if scope == "user" and context.public_session_id is not None:
             continue
-        usage = scope_usage(db, context, call, field)
+        usage = scope_usage(db, context, call, field, now=now)
         if usage["requests_last_minute"] >= getattr(settings, scope + "_requests_per_minute"):
             raise AppError(429, "request_limit_exceeded", "Request limit reached; retry later")
         if usage["active_calls"] >= getattr(settings, scope + "_concurrent_calls"):
@@ -104,7 +105,8 @@ def reserve_step(db, context, call, request, pricing, runtime):
     )
     # Keep one call in its admission day; running/unknown reservations carry
     # forward until accounted, so crossing midnight cannot reset an in-flight run.
-    if call.created_at.date() != datetime.now(UTC).date():
+    now = datetime.now(UTC)
+    if call.created_at.astimezone(UTC).date() != now.date():
         raise AppError(
             409, "token_reservation_day_changed", "Start a fresh request for the new UTC day"
         )
@@ -112,7 +114,7 @@ def reserve_step(db, context, call, request, pricing, runtime):
     for scope, field in (("tenant", None), ("user", "created_by"), ("agent", "agent_config_id")):
         if scope == "user" and context.public_session_id is not None:
             continue
-        used = scope_usage(db, context, call, field)["tokens_reserved_today"]
+        used = scope_usage(db, context, call, field, now=now)["tokens_reserved_today"]
         if used + call.reserved_tokens + bound > getattr(
             request.app.state.settings, scope + "_daily_token_budget"
         ):
@@ -127,14 +129,15 @@ def settle(call):
     if call.steps and all(
         "token_reservation" in step or step.get("attempts") == 0 for step in call.steps
     ):
-        call.reserved_tokens = sum(
-            0
-            if step.get("attempts") == 0
-            else step["input_tokens"] + step["output_tokens"]
-            if step.get("usage_complete")
-            else step.get("token_reservation", 0)
-            for step in call.steps
-        )
+        reserved = 0
+        for step in call.steps:
+            if step.get("attempts") == 0:
+                continue
+            known = (step.get("input_tokens") or 0) + (step.get("output_tokens") or 0)
+            reserved += (
+                known if step.get("usage_complete") else max(known, step["token_reservation"])
+            )
+        call.reserved_tokens = reserved
         return
     if call.status == "running":
         return
@@ -150,6 +153,7 @@ def view(db, context, request):
     from uuid import uuid4
 
     placeholder = SimpleNamespace(id=uuid4(), created_by=context.user_id, agent_config_id=None)
+    now = datetime.now(UTC)
     fields = ("requests_per_minute", "concurrent_calls", "daily_token_budget")
     return {
         "day_timezone": "UTC",
@@ -159,6 +163,6 @@ def view(db, context, request):
             }
             for scope in ("tenant", "user", "agent")
         },
-        "tenant_usage": scope_usage(db, context, placeholder),
-        "current_user_usage": scope_usage(db, context, placeholder, "created_by"),
+        "tenant_usage": scope_usage(db, context, placeholder, now=now),
+        "current_user_usage": scope_usage(db, context, placeholder, "created_by", now=now),
     }

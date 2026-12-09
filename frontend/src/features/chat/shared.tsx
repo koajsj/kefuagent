@@ -15,6 +15,38 @@ export const errorText = (error: any) =>
   error.code === "version_conflict"
     ? "会话已被其他人更新，请重新打开后操作。"
     : error.message || "请求失败";
+// Reconcile only messages captured when the bounded Demo check began.
+export function reconcileDemoHistory(current: Row[], checked: Row[], capturedIds: string[]): Row[] {
+  const byId = new Map(checked.map((message) => [message.id, message]));
+  const captured = new Set(capturedIds);
+  return current.map((message) => !captured.has(message.id) ? message : byId.get(message.id) ?? (message.role === "user" || message.source === "manual" ? message : {
+    id: message.id, role: message.role, created_at: message.created_at, model_call_id: message.model_call_id,
+    content: "[知识来源已失效或无法确认]", citations: [], metadata: { redacted: true },
+  }));
+}
+export function historyIdsQuery(ids: string[], demo = false): string {
+  const query = new URLSearchParams(demo ? { revalidate: "1" } : undefined);
+  ids.forEach((id) => query.append("id", id));
+  return query.toString();
+}
+export async function readHistoryByIds(
+  ids: string[],
+  load: (query: string) => Promise<Row[]>,
+  isCurrent: () => boolean,
+): Promise<Map<string, Row> | null> {
+  const unique = [...new Set(ids)];
+  const checked = new Map<string, Row>();
+  for (let start = 0; start < unique.length && isCurrent(); start += 100) {
+    for (const row of await load(historyIdsQuery(unique.slice(start, start + 100)))) {
+      checked.set(row.id, row);
+    }
+  }
+  return isCurrent() ? checked : null;
+}
+export function appendHistory(current: Row[], rows: Row[]): Row[] {
+  const existing = new Set(current.map((row) => row.id));
+  return [...current, ...rows.filter((row) => !existing.has(row.id))];
+}
 export function Message({
   message: m,
   visitor = false,

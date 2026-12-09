@@ -17,7 +17,7 @@ from support_agent.errors import AppError
 from support_agent.models import WidgetBootstrap, WidgetSite
 from support_agent.security import token_digest
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 
 
 def normalize_origin(value):
@@ -205,26 +205,36 @@ def signed_payload(settings, publication, site, nonce, expires_at):
     ).encode()
 
 
+def lock_issuance(db, namespace, tenant_id):
+    locked = db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,0))"),
+        {"key": f"{namespace}:{tenant_id}"},
+    )
+    if not locked:
+        raise AppError(409, "source_review_busy", "Visitor credential issuance is busy; retry")
+
+
 def bootstrap(db, pid, data, request):
     from support_agent.services.public_delivery import locate
 
-    publication, _, _ = locate(db, pid, request)
     # Browser clients use the platform iframe: cross-origin fetch is intentionally
     # unsupported (no wildcard CORS), and a forged Origin never replaces the MAC.
     if request.headers.get("origin") != request.app.state.settings.web_origin:
         raise AppError(
             403, "widget_origin_denied", "Bootstrap must be exchanged by the configured iframe"
         )
-    site = db.scalar(
-        select(WidgetSite)
-        .where(
-            WidgetSite.tenant_id == publication.tenant_id,
-            WidgetSite.id == data.site_id,
-            WidgetSite.publication_id == publication.id,
+    with reject_source_contention():
+        publication, _, _ = locate(db, pid, request, nowait=True, lock_config=True)
+        site = db.scalar(
+            select(WidgetSite)
+            .where(
+                WidgetSite.tenant_id == publication.tenant_id,
+                WidgetSite.id == data.site_id,
+                WidgetSite.publication_id == publication.id,
+            )
+            .with_for_update(read=True, nowait=True)
+            .execution_options(populate_existing=True)
         )
-        .with_for_update(read=True)
-        .execution_options(populate_existing=True)
-    )
     ensure_site(site, active=True)
     now = datetime.now(UTC)
     if not now.timestamp() < data.expires_at <= now.timestamp() + 60:
@@ -243,10 +253,19 @@ def bootstrap(db, pid, data, request):
         raise AppError(403, "widget_assertion_invalid", "Website backend signature is invalid")
     # Unique nonce provides durable cross-process replay protection. No credential
     # is reissued on a retry; the website backend must issue a fresh assertion.
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
-        {"key": "widget-bootstrap:" + str(site.tenant_id)},
-    )
+    lock_issuance(db, "widget-bootstrap", site.tenant_id)
+    ensure_site(site, active=True)
+    now = datetime.now(UTC)
+    if data.expires_at <= now.timestamp():
+        raise AppError(403, "widget_assertion_expired", "Website assertion has expired")
+    if db.scalar(
+        select(WidgetBootstrap.id).where(
+            WidgetBootstrap.tenant_id == site.tenant_id,
+            WidgetBootstrap.site_id == site.id,
+            WidgetBootstrap.nonce == data.nonce,
+        )
+    ):
+        raise AppError(409, "widget_assertion_replayed", "Website assertion was already used")
     count = db.scalar(
         select(func.count())
         .select_from(WidgetBootstrap)
@@ -260,7 +279,7 @@ def bootstrap(db, pid, data, request):
     from uuid import uuid4
 
     grant_id = uuid4()
-    expires_at = datetime.fromtimestamp(data.expires_at, UTC)
+    expires_at = min(datetime.fromtimestamp(data.expires_at, UTC), site.verification_expires_at)
     token = signed_credential(
         request.app.state.settings,
         "bootstrap",
@@ -278,6 +297,8 @@ def bootstrap(db, pid, data, request):
     )
     db.add(row)
     db.flush()
+    if expires_at <= datetime.now(UTC):
+        raise AppError(403, "widget_assertion_expired", "Website assertion or verification expired")
     return {"token": token, "expires_at": row.expires_at, "origin": site.origin}
 
 
@@ -300,14 +321,14 @@ def consume(db, publication, token, request):
             WidgetSite.id == grant.site_id,
             WidgetSite.publication_id == publication.id,
         )
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=True)
         .execution_options(populate_existing=True)
     )
     ensure_site(site, active=True)
     grant = db.scalar(
         select(WidgetBootstrap)
         .where(WidgetBootstrap.id == grant.id, WidgetBootstrap.tenant_id == publication.tenant_id)
-        .with_for_update()
+        .with_for_update(nowait=True)
         .execution_options(populate_existing=True)
     )
     if (
@@ -327,10 +348,10 @@ def consume(db, publication, token, request):
     ):
         raise AppError(401, "widget_bootstrap_invalid", "Bootstrap signature is no longer valid")
     grant.consumed_at = datetime.now(UTC)
-    return site
+    return site, grant.expires_at
 
 
-def authenticate_site(db, visitor, request):
+def current_visitor_site(db, visitor, *, nowait=False):
     site = db.scalar(
         select(WidgetSite)
         .where(
@@ -338,14 +359,18 @@ def authenticate_site(db, visitor, request):
             WidgetSite.id == visitor.site_id,
             WidgetSite.publication_id == visitor.publication_id,
         )
-        .with_for_update(read=True)
+        .with_for_update(read=True, nowait=nowait)
         .execution_options(populate_existing=True)
     )
     ensure_site(site, active=True)
-    if visitor.site_version != site.version or request.headers.get("origin") not in (
-        None,
-        request.app.state.settings.web_origin,
-    ):
+    if visitor.site_version != site.version:
+        raise AppError(409, "visitor_access_revoked", "Website authorization is no longer current")
+    return site
+
+
+def authenticate_site(db, visitor, request, *, nowait=False):
+    site = current_visitor_site(db, visitor, nowait=nowait)
+    if request.headers.get("origin") not in (None, request.app.state.settings.web_origin):
         raise AppError(401, "visitor_access_revoked", "Website authorization is no longer current")
     return site
 

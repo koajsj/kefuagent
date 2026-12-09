@@ -12,7 +12,7 @@
 - 最近运行可展开时间线和回答级人工反馈。诊断仅发起人/企业管理员可读，反馈是内部协作备注，处理状态仅管理员或当前负责人可改；不自动写入知识或记忆。概览可筛选访客满意度并跳转原会话，满意度不是 AI 准确率。
 - Agent 配置页提供版本/变更字段记录，不保存历史 Prompt 正文，不支持历史恢复；当前版本和发布版本仍沿用原机制。知识页只展示真实返回的最终命中排名、策略、分数和来源，不能展示后端未采集的候选过滤过程。
 
-这些功能的本轮证据仅为源码、类型和契约检查，见[深度审查记录](DEEP_AUDIT_REPORT.md)。没有 React 构建产物时服务仍回退旧 ES Modules；旧界面不具备上述新增视图、反馈与时间线，不承诺与 React 功能对等。本轮未构建、未验收浏览器或正式 API。
+这些功能的本轮证据来自源码、类型和契约检查。开发模式缺少完整 React 入口时可使用旧 ES Modules。旧界面覆盖基本管理与会话，新增视图、反馈和执行时间线由 React 提供。构建、正式 API 和浏览器需另行验收。[深度审查记录](DEEP_AUDIT_REPORT.md)
 
 ## 本机开发与交付
 
@@ -25,7 +25,7 @@ npm run build:demo --prefix frontend
 
 正式产物在 `src/support_agent/web-react`，Demo 产物在 `frontend/dist-demo`。两者均忽略 Git。正式构建完成后再构建 wheel（`uv build --wheel`）；Hatch 显式包含已生成的 React 资源。Dockerfile 有独立 Node 构建阶段。
 
-正式 FastAPI 仍使用 `/`、`/assets/*`、`/chat/{publication_id}`、`/widget.js`。检测到正式 React 构建时交付新页面；没有构建时暂时回退旧界面。旧 `web/` 保留供迁移参照与回退，不在本轮删除。管理端使用 Hash 路由，访客端保留原公开 URL。
+FastAPI 继续通过 `/`、`/assets/*`、`/chat/{publication_id}` 和 `/widget.js` 交付前端。生产启动和生产预检要求入口包含 React 根节点、本地模块脚本，且入口直接引用的 `/assets/` 资源存在可读。旧 `web/` 供开发回退并提供正式 Widget 脚本。管理端使用 Hash 路由，访客端保留原公开 URL。
 
 `npm run dev --prefix frontend` 启动 Vite，并将 `/api` 代理到本机 8000；开发访问地址须与后端 `WEB_ORIGIN` 一致，否则 Cookie 写操作会被拒绝。更简单的集成检查方式是构建后从 FastAPI 的同一可信 Origin 访问。
 

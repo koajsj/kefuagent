@@ -19,7 +19,7 @@ def administration(request: Request, context: TenantAdmin):
         "automatic_migrations": False,
         "backup_last_verified_at": None,
         "backup_mode": "operator_consistent_database_files_and_keys",
-        "worker": "optional_postgresql_worker_product_jobs_opt_in; runtime_health_UNKNOWN",
+        "worker": "optional_postgresql_worker_product_jobs_opt_in; runtime_health_UNKNOWN; see_worker_batch_logs",
         "retention": {
             field: getattr(settings, "retention_" + field)
             for field in ("conversations_days", "visitors_days", "calls_days", "audit_days")

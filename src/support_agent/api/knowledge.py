@@ -14,6 +14,7 @@ from support_agent.rag_schemas import (
     ChunkOut,
     DocumentOut,
     DocumentPublication,
+    DocumentVersion,
     KnowledgeCreate,
     KnowledgeDeletionPreview,
     KnowledgeOut,
@@ -150,8 +151,10 @@ def document(document_id: UUID, db: Database, context: TenantContext):
 
 
 @router.post("/documents/{document_id}/reprocess", response_model=DocumentOut)
-def reprocess(document_id: UUID, request: Request, db: Database, context: TenantAdmin):
-    return knowledge.process(db, context, document_id, request)
+def reprocess(
+    document_id: UUID, data: DocumentVersion, request: Request, db: Database, context: TenantAdmin
+):
+    return knowledge.process(db, context, document_id, request, expected=data)
 
 
 @router.delete(

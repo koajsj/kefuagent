@@ -13,6 +13,7 @@ from support_agent.credentials import Keyring, cipher
 from support_agent.db import EXPECTED_REVISION
 from support_agent.errors import AppError
 from support_agent.providers import validate_base_url
+from support_agent.web_assets import ReactAssetsError, validate_react_assets
 
 RLS_TABLES = (
     "knowledge_indexes",
@@ -69,6 +70,18 @@ def inspect(settings, engine, *, production=False):
 
     def add(name, status, message):
         checks.append({"name": name, "status": status, "message": message})
+
+    try:
+        validate_react_assets()
+    except ReactAssetsError as exc:
+        add("react_assets", "error" if production else "warning", str(exc))
+    else:
+        add("react_assets", "ok", "正式 React 入口及其直接引用的本地资源存在且可读。")
+    add(
+        "worker_runtime",
+        "warning",
+        "Worker 独立启用，运行状态 UNKNOWN。请核对进程命令、最近批次日志及任务结果。",
+    )
 
     rate_key = settings.http_rate_key or settings.public_rate_key
     ingress_ready = settings.http_limits_enabled and rate_key is not None

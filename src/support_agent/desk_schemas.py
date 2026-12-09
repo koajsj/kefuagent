@@ -163,6 +163,7 @@ class CustomerMemoryOut(Output):
     source_message_id: UUID
     confirmed_by: UUID
     content: str | None
+    source_verified: bool = False
     expires_at: datetime
     deleted_at: datetime | None
     version: int

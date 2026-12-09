@@ -8,6 +8,7 @@ from sqlalchemy import select
 from support_agent.models import Conversation, Message
 from support_agent.retrieval import reference_is_safe
 from support_agent.services import desk_tools, workspace
+from support_agent.services.memory import sensitive
 from support_agent.services.operations import service_times
 from support_agent.services.resources import get_owned
 
@@ -51,7 +52,11 @@ def materialize(db, context, call, key, arguments, retriever):
             .limit(6)
         ).all()
         return {
-            "messages": [{"id": str(mid), "content": value[:400]} for mid, value in reversed(rows)]
+            "messages": [
+                {"id": str(mid), "content": value[:400]}
+                for mid, value in reversed(rows)
+                if not sensitive(value)
+            ]
         }
     if key == "knowledge_search":
         selected = set((call.result or {}).get("knowledge_base_ids", []))
@@ -69,14 +74,14 @@ def materialize(db, context, call, key, arguments, retriever):
     raise ValueError("Unknown snapshot capability")
 
 
-def still_current(db, context, call, key, result, retriever):
+def still_current(db, context, call, key, result, retriever, *, nowait=False):
     if key in desk_tools.ALL_KEYS:
-        return desk_tools.still_current(db, context, call, key, result)
+        return desk_tools.still_current(db, context, call, key, result, nowait=nowait)
     if key == "knowledge_search":
         hits = result["hits"]
         ids = [UUID(hit["chunk_id"]) for hit in hits]
         rows = retriever.current_chunks(
-            db, context, ids, lock=True, current_only=call.status == "running"
+            db, context, ids, lock=True, current_only=call.status == "running", nowait=nowait
         )
         selected = set((call.result or {}).get("knowledge_base_ids", []))
         allowed = {
@@ -106,7 +111,9 @@ def still_current(db, context, call, key, result, retriever):
             ).all()
         )
         return all(
-            UUID(entry["id"]) in rows and rows[UUID(entry["id"])][:400] == entry["content"]
+            (source := rows.get(UUID(entry["id"]))) is not None
+            and not sensitive(source)
+            and source[:400] == entry["content"]
             for entry in entries
         )
     # Operational state is a timestamped observation. Comparing mutable SLA values

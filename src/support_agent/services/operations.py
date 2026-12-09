@@ -17,7 +17,7 @@ from support_agent.models import (
     User,
 )
 from support_agent.services.audit import record
-from support_agent.services.resources import get_owned
+from support_agent.services.resources import get_owned, reject_source_contention
 
 
 def service_times(row):
@@ -364,22 +364,39 @@ def listing(db, context, *, limit, offset, q, queue, assignee_id, priority, sort
     return describe_conversations(db, context, rows)
 
 
+def check_public_reply_expiry(expires_at):
+    if expires_at <= datetime.now(UTC):
+        raise AppError(409, "visitor_access_revoked", "Visitor session or website is unavailable")
+
+
 def public_reply_guard(db, context, row, request):
     from support_agent.models import VisitorSession
     from support_agent.services.public_delivery import locate
+    from support_agent.services.widget_identity import current_visitor_site
 
-    visitor = db.scalar(
-        select(VisitorSession)
-        .where(
-            VisitorSession.tenant_id == context.tenant_id, VisitorSession.conversation_id == row.id
+    # The caller holds the conversation for writing. Do not wait on public
+    # authorization rows held by a request that is about to lock that conversation.
+    with reject_source_contention():
+        visitor = db.scalar(
+            select(VisitorSession)
+            .where(
+                VisitorSession.tenant_id == context.tenant_id,
+                VisitorSession.conversation_id == row.id,
+            )
+            .with_for_update(read=True, nowait=True)
+            .execution_options(populate_existing=True)
         )
-        .with_for_update(read=True)
-    )
-    if not visitor or visitor.ended_at or visitor.expires_at <= datetime.now(UTC):
-        raise AppError(409, "visitor_access_revoked", "Visitor session is unavailable")
-    publication, _, _ = locate(db, visitor.publication_id, request)
-    if (
-        publication.tenant_id != context.tenant_id
-        or publication.version != visitor.publication_version
-    ):
-        raise AppError(409, "visitor_access_revoked", "Public delivery is no longer authorized")
+        if not visitor or visitor.ended_at or visitor.expires_at <= datetime.now(UTC):
+            raise AppError(409, "visitor_access_revoked", "Visitor session is unavailable")
+        publication, _, _ = locate(
+            db, visitor.publication_id, request, nowait=True, lock_config=True
+        )
+        if (
+            publication.tenant_id != context.tenant_id
+            or publication.version != visitor.publication_version
+        ):
+            raise AppError(409, "visitor_access_revoked", "Public delivery is no longer authorized")
+        site = current_visitor_site(db, visitor, nowait=True)
+    authorized_until = min(visitor.expires_at, site.verification_expires_at)
+    check_public_reply_expiry(authorized_until)
+    return publication, authorized_until

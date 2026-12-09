@@ -30,8 +30,8 @@ def set_consent(data: ConsentInput, request: Request, db: Database, context: Ten
 
 
 @router.get("", response_model=list[MemoryOut])
-def listing(db: Database, context: TenantContext):
-    return user_memory.listing(db, context)
+def listing(request: Request, db: Database, context: TenantContext):
+    return user_memory.listing(db, context, request)
 
 
 @router.post("/cleanup")
@@ -40,8 +40,8 @@ def cleanup(request: Request, db: Database, context: TenantContext):
 
 
 @router.get("/usage/{call_id}", response_model=MemoryUsageOut)
-def usage(call_id: UUID, db: Database, context: TenantContext):
-    return user_memory.usage(db, context, call_id)
+def usage(call_id: UUID, request: Request, db: Database, context: TenantContext):
+    return user_memory.usage(db, context, call_id, request)
 
 
 @router.delete("", status_code=204)

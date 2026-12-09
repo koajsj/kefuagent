@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
-from support_agent.dependencies import Database, TenantAdmin
+from support_agent.dependencies import Database, TenantAdmin, locked_staff_context, resume_context
 from support_agent.models import ModelCall, ModelCredential
 from support_agent.rag_schemas import CallOut, CredentialCreate, CredentialOut, UsageLimitsOut
 from support_agent.services import chat, model_configs
@@ -67,21 +67,30 @@ def calls(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    return chat.reconcile_expired(
+    context = locked_staff_context(db, context, request, admin=True)
+    rows = chat.reconcile_expired(
         db, context, list_owned(db, ModelCall, context, limit, offset), request
     )
+    resume_context(db, context, request, admin=True)
+    return rows
 
 
 @router.get("/model-calls/{call_id}", response_model=CallOut)
 def call(call_id: UUID, request: Request, db: Database, context: TenantAdmin):
-    return chat.reconcile_expired(
+    context = locked_staff_context(db, context, request, admin=True)
+    row = chat.reconcile_expired(
         db, context, [get_owned(db, ModelCall, context, call_id)], request
     )[0]
+    resume_context(db, context, request, admin=True)
+    return row
 
 
 @router.get("/model-calls/{call_id}/cost")
-def cost(call_id: UUID, db: Database, context: TenantAdmin):
+def cost(call_id: UUID, request: Request, db: Database, context: TenantAdmin):
     from support_agent.services.costs import estimate
 
+    context = locked_staff_context(db, context, request, admin=True)
     row = get_owned(db, ModelCall, context, call_id)
-    return {"call_id": row.id, "kind": row.kind, **estimate(row.steps)}
+    result = {"call_id": row.id, "kind": row.kind, **estimate(row.steps)}
+    resume_context(db, context, request, admin=True)
+    return result

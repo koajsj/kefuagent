@@ -1,10 +1,10 @@
 """Contracts for private knowledge indexing, customer portability and staff drafts."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, field_serializer
 
 from support_agent.rag_schemas import Citation, SearchHit, SearchInput
 from support_agent.schemas import Input, Output
@@ -94,6 +94,21 @@ class ExportOut(Output):
     expires_at: datetime
     created_at: datetime
     updated_at: datetime
+
+    @field_serializer("manifest")
+    def public_manifest(self, manifest: dict) -> dict[str, int]:
+        # Task receipts must never deliver archived filenames or source details.
+        if self.status != "READY" or self.expires_at <= datetime.now(UTC):
+            return {}
+        files, attachments = manifest.get("files"), manifest.get("attachments")
+        if not isinstance(files, list) or not isinstance(attachments, list):
+            return {}
+        return {
+            "file_count": len(files),
+            "attachment_count": sum(
+                isinstance(entry, dict) and "path" in entry for entry in attachments
+            ),
+        }
 
 
 class DraftCreate(Input):

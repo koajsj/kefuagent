@@ -138,6 +138,8 @@ def record_failure(db: Session, request, reason: str):
             break
     if path.startswith("/api/v1/auth/"):
         action = "auth." + path.rsplit("/", 1)[-1]
+    if reason == "transaction_outcome_unknown":
+        action = "request.commit_unconfirmed"
     record(
         db,
         request,

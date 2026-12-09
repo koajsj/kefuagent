@@ -3,7 +3,13 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import select
 
-from support_agent.dependencies import Database, TenantAdmin, TenantContext
+from support_agent.dependencies import (
+    Database,
+    TenantAdmin,
+    TenantContext,
+    locked_staff_context,
+    resume_context,
+)
 from support_agent.models import AgentConfig, AgentTool, ToolDefinition, ToolExecution
 from support_agent.services import tools
 from support_agent.services.resources import get_owned, list_owned
@@ -131,17 +137,23 @@ def executions(
 ):
     from support_agent.services.tool_execution import execution_view, reconcile_executions
 
+    context = locked_staff_context(db, context, request, admin=True)
     reconcile_executions(db, context, request)
-    return [
+    result = [
         execution_view(db, context, row, request)
         for row in list_owned(db, ToolExecution, context, limit, offset)
     ]
+    resume_context(db, context, request, admin=True)
+    return result
 
 
 @router.get("/tool-executions/{execution_id}", response_model=ExecutionOut)
 def execution(execution_id: UUID, request: Request, db: Database, context: TenantAdmin):
     from support_agent.services.tool_execution import execution_view, reconcile_executions
 
+    context = locked_staff_context(db, context, request, admin=True)
     row = get_owned(db, ToolExecution, context, execution_id)
     reconcile_executions(db, context, request, call_id=row.model_call_id)
-    return execution_view(db, context, row, request)
+    result = execution_view(db, context, row, request)
+    resume_context(db, context, request, admin=True)
+    return result

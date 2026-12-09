@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, null, select
 
 from support_agent.db import set_tenant
-from support_agent.dependencies import resume_context
+from support_agent.dependencies import locked_staff_context, resume_context
 from support_agent.errors import AppError
 from support_agent.models import AgentConfig, Conversation, Message, ModelCall
 from support_agent.prompting import (
@@ -38,6 +38,7 @@ from support_agent.services import (
     workspace,
 )
 from support_agent.services.audit import record
+from support_agent.services.memory import sensitive
 from support_agent.services.model_configs import resolve_config
 from support_agent.services.resources import get_owned
 
@@ -49,7 +50,7 @@ SYSTEM = (
 UNRESOLVED = "无法从现有资料确认。请补充具体问题，或联系人工核实。"
 
 
-def expire_active_calls(db, context, conversation_id, request=None):
+def expire_active_calls(db, context, conversation_id, request=None, *, nowait=False):
     rows = db.scalars(
         select(ModelCall)
         .where(
@@ -57,7 +58,8 @@ def expire_active_calls(db, context, conversation_id, request=None):
             ModelCall.conversation_id == conversation_id,
             ModelCall.status == "running",
         )
-        .with_for_update()
+        .order_by(ModelCall.id)
+        .with_for_update(nowait=nowait)
     ).all()
     for row in rows:
         if row.lease_expires_at <= datetime.now(UTC):
@@ -80,7 +82,7 @@ def expire_active_calls(db, context, conversation_id, request=None):
                 )
                 from support_agent.services.tool_execution import reconcile_executions
 
-                reconcile_executions(db, context, request, call_id=row.id)
+                reconcile_executions(db, context, request, call_id=row.id, nowait=nowait)
         else:
             raise AppError(
                 409,
@@ -105,20 +107,13 @@ def output(call, request_id, answer="", citations=None, status=None, error=None)
 
 
 def replay(db, context, call, request):
-    user_memory.ensure_delivery(db, context, call, lock=True)
+    reconcile_expired(db, context, [call], request)
+    memory_expires_at = user_memory.ensure_delivery(db, context, call, lock=True)
     if call.status == "running":
-        if call.lease_expires_at <= datetime.now(UTC):
-            call.status = "failed"
-            call.phase = "failed"
-            call.error_category = "interrupted_result_unknown"
-            call.attempts = None
         return output(call, request.state.request_id, error=call.error_category)
     if not call.result:
         return output(call, request.state.request_id)
-    result = ChatOut.model_validate(
-        {key: value for key, value in call.result.items() if key in ChatOut.model_fields}
-    )
-    if result.citations or call.kind == "chat":
+    if "citations" in call.result or call.kind == "chat":
         from support_agent.services import agent_turns
 
         if not agent_turns.current_citations(
@@ -131,6 +126,11 @@ def replay(db, context, call, request):
                 status="unresolved",
                 error="evidence_changed",
             )
+    result = ChatOut.model_validate(
+        {key: value for key, value in call.result.items() if key in ChatOut.model_fields}
+    )
+    resume_context(db, context, request)
+    user_memory.check_delivery_expiry(memory_expires_at)
     return result.model_copy(update={"request_id": request.state.request_id})
 
 
@@ -144,7 +144,7 @@ def history_messages(db, context, conversation_id, request, *, calls=None, knowl
                 ModelCall.tenant_id == context.tenant_id,
                 ModelCall.conversation_id == conversation_id,
                 ModelCall.kind == "chat",
-                ModelCall.status.in_(["answered", "unresolved"]),
+                ModelCall.status.in_(["answered", "unresolved", "failed"]),
             )
             .order_by(ModelCall.created_at.desc(), ModelCall.id.desc())
             .limit(4)
@@ -153,6 +153,10 @@ def history_messages(db, context, conversation_id, request, *, calls=None, knowl
     items = []
     dependencies = set()
     for call in reversed(calls):
+        if call.status == "failed":
+            items.clear()
+            dependencies.clear()
+            continue
         pair = db.scalars(
             select(Message)
             .where(
@@ -162,20 +166,26 @@ def history_messages(db, context, conversation_id, request, *, calls=None, knowl
             )
             .order_by(Message.created_at, Message.id)
         ).all()
-        if len(pair) == 2 and [m.role for m in pair] == ["user", "assistant"]:
-            items.append({"role": "user", "content": pair[0].content})
-            from support_agent.services.agent_turns import current_citations
+        if [m.role for m in pair] != ["user", "assistant"] or sensitive(pair[0].content):
+            # A follow-up must not inherit an older question across an excluded round.
+            items.clear()
+            dependencies.clear()
+            continue
+        items.append({"role": "user", "content": pair[0].content})
+        if sensitive(pair[1].content):
+            continue
+        from support_agent.services.agent_turns import current_citations
 
-            allowed = (
-                knowledge_base_ids
-                if knowledge_base_ids is not None
-                else workspace.knowledge_ids(db, context, call.agent_config_id)
-            )
-            if not (call.result or {}).get("user_memory_dependencies") and current_citations(
-                db, context, call, request, allowed, current_only=True
-            ):
-                dependencies |= knowledge_provenance.sources(call)
-                items.append({"role": "assistant", "content": pair[1].content})
+        allowed = (
+            knowledge_base_ids
+            if knowledge_base_ids is not None
+            else workspace.knowledge_ids(db, context, call.agent_config_id)
+        )
+        if not (call.result or {}).get("user_memory_dependencies") and current_citations(
+            db, context, call, request, allowed, current_only=True
+        ):
+            dependencies |= knowledge_provenance.sources(call)
+            items.append({"role": "assistant", "content": pair[1].content})
     return items, dependencies
 
 
@@ -302,7 +312,6 @@ def compose_answer(completion, citations, reason, preferences):
             return extract, "verified_extracts", []
         claims = [AnswerClaim.model_validate(item) for item in raw]
         sources = {item.chunk_id: n for n, item in enumerate(citations, 1)}
-        from support_agent.services.memory import sensitive
 
         if any(
             not set(claim.chunk_ids).issubset(sources)
@@ -401,8 +410,30 @@ def conflicting_claims(evidence):
     return False
 
 
+def find_replay(db, context, conversation_id, key, kind, digest):
+    existing = db.scalar(
+        select(ModelCall).where(
+            ModelCall.tenant_id == context.tenant_id,
+            ModelCall.conversation_id == conversation_id,
+            ModelCall.idempotency_key == key,
+        )
+    )
+    if existing and (
+        existing.visitor_session_id != context.public_session_id
+        or (context.public_session_id is None and existing.created_by != context.user_id)
+        or existing.kind != kind
+        or existing.input_digest != digest
+    ):
+        raise AppError(
+            409, "idempotency_conflict", "Key is already associated with another request"
+        )
+    return existing
+
+
 def turn(db, context, conversation_id, data, request):
+    context = locked_staff_context(db, context, request)
     conversation = get_owned(db, Conversation, context, conversation_id, lock=True)
+    context = resume_context(db, context, request)
     if conversation.channel == "public":
         raise AppError(
             409,
@@ -417,20 +448,8 @@ def turn(db, context, conversation_id, data, request):
             sort_keys=True,
         ).encode()
     ).hexdigest()
-    existing = db.scalar(
-        select(ModelCall).where(
-            ModelCall.tenant_id == context.tenant_id,
-            ModelCall.conversation_id == conversation_id,
-            ModelCall.idempotency_key == data.idempotency_key,
-        )
-    )
+    existing = find_replay(db, context, conversation_id, data.idempotency_key, "chat", digest)
     if existing:
-        if existing.kind != "chat" or existing.input_digest != digest:
-            raise AppError(
-                409,
-                "idempotency_conflict",
-                "Idempotency key is already associated with different input",
-            )
         return replay(db, context, existing, request)
     expire_active_calls(db, context, conversation_id, request)
     if conversation.status != "open":
@@ -610,6 +629,7 @@ def turn(db, context, conversation_id, data, request):
                 created_by=context.user_id,
                 role="assistant",
                 content=answer,
+                created_at=func.clock_timestamp(),
                 source="rag",
                 model_call_id=call_id,
                 message_metadata={
@@ -735,13 +755,15 @@ def apply_usage(row, completion, failure):
 
 def resume_after_call(db, context, request, call_id, elapsed, completion, failure, *, admin=False):
     try:
-        return resume_context(db, context, request, admin=admin)
+        return locked_staff_context(db, context, request, admin=admin)
     except AppError:
         # The engine may finish accounting for its own reservation after the caller loses access.
         # It must not persist an assistant message or return a model response to that caller.
         db.rollback()
         set_tenant(db, context.tenant_id)
         row = get_owned(db, ModelCall, context, call_id, lock=True)
+        if row.status != "running":
+            raise
         row.status = "failed"
         row.phase = "failed"
         row.error_category = "access_revoked"
@@ -761,10 +783,12 @@ def resume_after_call(db, context, request, call_id, elapsed, completion, failur
         raise
 
 
-def reconcile_expired(db, context, rows, request):
-    for old in rows:
+def reconcile_expired(db, context, rows, request, *, nowait=False):
+    # Lists and details can overlap; take row locks by ID and preserve the
+    # original pagination order in the returned records.
+    for old in sorted(rows, key=lambda row: row.id):
         if old.status == "running" and old.lease_expires_at <= datetime.now(UTC):
-            row = get_owned(db, ModelCall, context, old.id, lock=True)
+            row = get_owned(db, ModelCall, context, old.id, lock=True, nowait=nowait)
             if row.status != "running" or row.lease_expires_at > datetime.now(UTC):
                 continue
             row.status = "failed"
@@ -775,7 +799,7 @@ def reconcile_expired(db, context, rows, request):
                 row.input_tokens = row.output_tokens = None
             from support_agent.services.tool_execution import reconcile_executions
 
-            reconcile_executions(db, context, request, call_id=row.id)
+            reconcile_executions(db, context, request, call_id=row.id, nowait=nowait)
             record(
                 db,
                 request,
